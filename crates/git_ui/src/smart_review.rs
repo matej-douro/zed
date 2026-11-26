@@ -1109,22 +1109,48 @@ mod tests {
         let image = headless
             .capture_screenshot(window_handle)
             .expect("headless screenshot");
-        let pixels = image
+        let opaque_black = image
             .pixels()
-            .map(|pixel| u32::from_be_bytes(pixel.0))
-            .collect::<Vec<_>>();
-        let non_black = pixels.iter().filter(|pixel| **pixel != 0xff000000).count();
-        let unique_colors = pixels
+            .filter(|pixel| pixel.0[0] == 0 && pixel.0[1] == 0 && pixel.0[2] == 0)
+            .count();
+
+        let content_left = 0;
+        let content_right = image.width() * 3 / 5;
+        let content_top = image.height() / 4;
+        let content_bottom = image.height() * 3 / 4;
+        let mut content_colors = std::collections::HashMap::new();
+        for y in content_top..content_bottom {
+            for x in content_left..content_right {
+                let [red, green, blue, _] = image.get_pixel(x, y).0;
+                *content_colors.entry((red, green, blue)).or_insert(0usize) += 1;
+            }
+        }
+        let background = content_colors
             .iter()
-            .collect::<std::collections::HashSet<_>>()
-            .len();
+            .max_by_key(|(_, count)| **count)
+            .map(|(color, _)| *color)
+            .expect("content region has pixels");
+        let meaningful = content_colors
+            .iter()
+            .filter(|(color, _)| **color != background)
+            .map(|(_, count)| *count)
+            .sum::<usize>();
+        let content_unique_colors = content_colors.len();
         println!(
-            "headless SmartReview screenshot: {}x{}, non_black={non_black}, unique_colors={unique_colors}",
+            "headless SmartReview screenshot: {}x{}, opaque_black={opaque_black}, content_region={}x{}, meaningful={meaningful}, content_unique_colors={content_unique_colors}",
             image.width(),
-            image.height()
+            image.height(),
+            content_right - content_left,
+            content_bottom - content_top
         );
-        assert!(non_black > 10_000, "expected rendered SmartReview pixels");
-        assert!(unique_colors > 10, "expected more than a blank frame");
+        assert!(
+            meaningful > 20_000,
+            "expected SmartReview editor content to paint pixels"
+        );
+        assert!(
+            content_unique_colors > 100,
+            "expected SmartReview editor content, not a blank region"
+        );
 
         let path = std::env::var_os("SMART_REVIEW_HEADLESS_SCREENSHOT")
             .map(PathBuf::from)
