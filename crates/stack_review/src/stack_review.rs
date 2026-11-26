@@ -9,16 +9,15 @@
 //! # Revisions
 //!
 //! Refs locate code and may move. [`PullRequest::head_ref`] names the branch
-//! whose tip should be read, while [`PullRequest::reviewed_sha`] pins the
-//! commit that the prose describes. A runtime must compare `reviewed_sha`
-//! against the actual head before presenting the prose as current; if they
-//! differ the prose is stale and must not silently describe newer code.
-//! `base_ref` and `base_sha` pin the other side of the diff.
+//! whose tip should be read, while [`PullRequest::reviewed_sha`] pins the code
+//! snapshot that the prose describes. `base_ref` and `base_sha` pin the other
+//! side of the diff.
 //!
-//! `reviewed_sha` is deliberately not required to equal the tip of `head_ref`.
-//! The payload may be committed on top of the reviewed branch (for example in
-//! an ignored metadata path), so the branch tip would include the payload
-//! itself; `reviewed_sha` always names the code state that the prose describes.
+//! `reviewed_sha` is deliberately not a branch tip and is not required to equal
+//! the tip of `head_ref`. The payload may be committed on top of the reviewed
+//! branch (for example in an ignored metadata path), so the branch tip includes
+//! the payload itself. Freshness resolution belongs to the future git loader,
+//! which must use the commit graph rather than raw ref equality.
 //!
 //! # Entry points
 //!
@@ -36,6 +35,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 
+use serde::de::Error as DeError;
 use serde::{Deserialize, Serialize};
 
 /// The only payload schema this crate accepts.
@@ -45,11 +45,21 @@ pub const SCHEMA_VERSION: u32 = 1;
 ///
 /// Paths are relative to the repository root, use `/` separators, and never
 /// contain `.` or `..` segments, empty segments, a leading `/`, a backslash,
-/// or control characters. [`RelPath::parse`] enforces these rules, and the
-/// payload entry points validate every path that arrives over JSON.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+/// or control characters. [`RelPath::parse`] and the [`Deserialize`]
+/// implementation enforce these rules.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct RelPath(String);
+
+impl<'de> Deserialize<'de> for RelPath {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let path = String::deserialize(deserializer)?;
+        Self::parse(path).map_err(DeError::custom)
+    }
+}
 
 impl RelPath {
     /// Validates and wraps a repository-relative path.
@@ -148,8 +158,7 @@ fn validate_relative_path(path: &str) -> Result<(), PathError> {
 
     let mut components = path.split('/');
     if let Some(first) = components.next()
-        && first.len() == 2
-        && first.ends_with(':')
+        && first.as_bytes().get(1).is_some_and(|byte| *byte == b':')
         && first
             .chars()
             .next()
@@ -188,10 +197,9 @@ pub enum FileStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", try_from = "StackReviewWire")]
 pub struct StackReview {
-    pub schema_version: u32,
-    pub stack: Stack,
-    /// Pull requests in review order, base-most first.
-    pub prs: Vec<PullRequest>,
+    schema_version: u32,
+    stack: Stack,
+    prs: Vec<PullRequest>,
 }
 
 #[derive(Deserialize)]
@@ -252,8 +260,9 @@ pub struct PullRequest {
     pub base_sha: String,
     /// The branch that carries this PR. Refs locate code and may move.
     pub head_ref: String,
-    /// The commit whose content `overview`, `dir_overviews`, and file
-    /// overviews describe. It must not advance with `head_ref`.
+    /// The commit that pins the code snapshot described by `overview`,
+    /// `dir_overviews`, and the file overviews. Freshness relative to
+    /// `head_ref` is resolved by the future git loader, not here.
     pub reviewed_sha: String,
     /// Required prose for the PR node.
     pub overview: String,
@@ -329,11 +338,9 @@ pub struct TourQuestion {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", try_from = "StackTourWire")]
 pub struct StackTour {
-    pub schema_version: u32,
-    /// Must match [`Stack::number`] in the review payload.
-    pub stack: u64,
-    /// Steps in reading order.
-    pub steps: Vec<TourStep>,
+    schema_version: u32,
+    stack: u64,
+    steps: Vec<TourStep>,
 }
 
 #[derive(Deserialize)]
@@ -365,8 +372,8 @@ impl TryFrom<StackTourWire> for StackTour {
 /// A validated pair of review and tour payloads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SmartReview {
-    pub review: StackReview,
-    pub tour: StackTour,
+    review: StackReview,
+    tour: StackTour,
 }
 
 /// A directory node derived from file paths.
@@ -392,6 +399,22 @@ pub struct DirectoryTree<'a> {
 }
 
 impl StackReview {
+    /// The payload schema version, always [`SCHEMA_VERSION`] for a validated
+    /// value.
+    pub fn schema_version(&self) -> u32 {
+        self.schema_version
+    }
+
+    /// The stack-level identity and refs.
+    pub fn stack(&self) -> &Stack {
+        &self.stack
+    }
+
+    /// Pull requests in review order, base-most first.
+    pub fn prs(&self) -> &[PullRequest] {
+        &self.prs
+    }
+
     /// Parses and validates `stack.review.json`.
     pub fn parse(json: &str) -> Result<Self, ParseError> {
         let wire: StackReviewWire = serde_json::from_str(json)?;
@@ -568,22 +591,17 @@ impl PullRequest {
         self.files.iter().find(|file| file.path.as_str() == path)
     }
 
-    /// Whether `head_sha` is the exact commit the prose was written against.
-    ///
-    /// A mismatch means the payload is stale: the runtime must not present the
-    /// prose as if it described the current head.
-    pub fn is_current(&self, head_sha: &str) -> bool {
-        self.reviewed_sha.eq_ignore_ascii_case(head_sha.trim())
-    }
-
     /// Derives the directory tree in render order.
     ///
     /// Entries are ordered case-insensitively by name, with directories and
-    /// files interleaved. A payload accepted by [`StackReview::parse`] always
-    /// has an overview for every implied directory; an error here means the
-    /// value was constructed outside that entry point.
+    /// files interleaved. Duplicate file paths, unsafe paths, missing
+    /// directory overviews, and file/directory collisions are rejected rather
+    /// than silently collapsed. A payload accepted by [`StackReview::parse`]
+    /// always has an overview for every implied directory; an error here means
+    /// the value was constructed outside that entry point.
     pub fn directory_tree(&self) -> Result<DirectoryTree<'_>, ValidationError> {
         let mut builder = DirectoryBuilder::default();
+        let mut paths = BTreeSet::new();
         for file in &self.files {
             if let Err(reason) = validate_relative_path(file.path.as_str()) {
                 return Err(ValidationError::new(
@@ -591,6 +609,14 @@ impl PullRequest {
                     ValidationErrorKind::UnsafePath {
                         path: file.path.as_str().to_owned(),
                         reason,
+                    },
+                ));
+            }
+            if !paths.insert(file.path.as_str()) {
+                return Err(ValidationError::new(
+                    format!("pr {}.files", self.id),
+                    ValidationErrorKind::DuplicateFilePath {
+                        path: file.path.as_str().to_owned(),
                     },
                 ));
             }
@@ -688,6 +714,23 @@ impl PullRequest {
 }
 
 impl StackTour {
+    /// The payload schema version, always [`SCHEMA_VERSION`] for a validated
+    /// value.
+    pub fn schema_version(&self) -> u32 {
+        self.schema_version
+    }
+
+    /// The stack number, which must match [`Stack::number`] in the review
+    /// payload.
+    pub fn stack(&self) -> u64 {
+        self.stack
+    }
+
+    /// Steps in reading order.
+    pub fn steps(&self) -> &[TourStep] {
+        &self.steps
+    }
+
     /// Parses and validates `stack.tour.json`.
     pub fn parse(json: &str) -> Result<Self, ParseError> {
         let wire: StackTourWire = serde_json::from_str(json)?;
@@ -884,6 +927,14 @@ impl TourStep {
 }
 
 impl SmartReview {
+    pub fn review(&self) -> &StackReview {
+        &self.review
+    }
+
+    pub fn tour(&self) -> &StackTour {
+        &self.tour
+    }
+
     /// Parses both payloads and enforces the cross-payload invariants.
     pub fn parse(review_json: &str, tour_json: &str) -> Result<Self, ParseError> {
         let review = StackReview::parse(review_json)?;
@@ -1077,7 +1128,7 @@ impl fmt::Display for ValidationError {
             }
             ValidationErrorKind::InvalidSha { value } => write!(
                 formatter,
-                "`{value}` is not an immutable commit SHA (7 to 64 hex digits)"
+                "`{value}` is not a full commit SHA (exactly 40 or 64 hex digits)"
             ),
             ValidationErrorKind::UnsafePath { path, reason } => {
                 write!(formatter, "unsafe path `{path}`: {reason}")
@@ -1157,6 +1208,11 @@ fn is_blank(value: &str) -> bool {
 
 fn is_valid_remote(remote: &str) -> bool {
     if remote.contains("://")
+        || remote.contains('@')
+        || remote.contains(':')
+        || remote.contains('?')
+        || remote.contains('#')
+        || remote.contains('\\')
         || remote.starts_with('/')
         || remote.ends_with('/')
         || remote
@@ -1166,14 +1222,10 @@ fn is_valid_remote(remote: &str) -> bool {
         return false;
     }
 
-    let mut segments = 0;
-    for segment in remote.split('/') {
-        if segment.is_empty() || segment == "." || segment == ".." {
-            return false;
-        }
-        segments += 1;
-    }
-    segments >= 3
+    remote.split('/').count() == 3
+        && remote
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
 }
 
 fn is_valid_ref_name(name: &str) -> bool {
@@ -1195,7 +1247,7 @@ fn is_valid_ref_name(name: &str) -> bool {
 }
 
 fn is_valid_sha(sha: &str) -> bool {
-    (7..=64).contains(&sha.len()) && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+    (sha.len() == 40 || sha.len() == 64) && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn validate_ref(location: &str, value: &str, errors: &mut Vec<ValidationError>) {
@@ -1323,14 +1375,12 @@ mod tests {
     #[test]
     fn parses_a_single_file_pr_without_a_directory_level() -> TestResult {
         let review = StackReview::parse(MINIMAL_REVIEW)?;
-        assert_eq!(review.schema_version, SCHEMA_VERSION);
-        assert_eq!(review.stack.number, 137);
-        assert_eq!(review.prs.len(), 1);
+        assert_eq!(review.schema_version(), SCHEMA_VERSION);
+        assert_eq!(review.stack().number, 137);
+        assert_eq!(review.prs().len(), 1);
 
         let pr = review.pull_request("p1").ok_or_else(|| missing("p1"))?;
         assert_eq!(pr.number, 4821);
-        assert!(pr.is_current("2222222"));
-        assert!(!pr.is_current("3333333"));
         assert_eq!(
             pr.file("README.md").map(|file| file.status),
             Some(FileStatus::Modified)
@@ -1396,8 +1446,8 @@ mod tests {
         );
 
         let pair = SmartReview::parse(MULTI_REVIEW, MULTI_TOUR)?;
-        assert_eq!(pair.review, review);
-        assert_eq!(pair.tour, tour);
+        assert_eq!(pair.review(), &review);
+        assert_eq!(pair.tour(), &tour);
         assert!(pair.validate().is_empty());
         Ok(())
     }
@@ -1486,7 +1536,7 @@ mod tests {
     }
 
     #[test]
-    fn unsafe_paths_are_rejected_with_reasons() -> TestResult {
+    fn relative_path_deserialization_validates() -> TestResult {
         let cases = [
             ("", PathError::Empty),
             ("/root.rs", PathError::Absolute),
@@ -1496,24 +1546,85 @@ mod tests {
             ("dir/", PathError::TrailingSlash),
             ("dir\\file.rs", PathError::Backslash),
             ("C:/file.rs", PathError::WindowsPrefix),
+            ("C:file.rs", PathError::WindowsPrefix),
+            ("z:relative", PathError::WindowsPrefix),
             ("a/./b.rs", PathError::CurrentDirectory),
             ("a/../b.rs", PathError::ParentDirectory),
         ];
 
         for (path, expected) in cases {
+            assert_eq!(RelPath::parse(path), Err(expected));
+            match serde_json::from_str::<RelPath>(&serde_json::to_string(path)?) {
+                Err(error) => assert!(
+                    error.to_string().contains(&expected.to_string()),
+                    "path {path:?} did not report {expected:?}: {error}"
+                ),
+                Ok(_) => panic!("path {path:?} deserialized without validation"),
+            }
+        }
+
+        assert_eq!(
+            serde_json::from_str::<RelPath>("\"src/lib.rs\"")?,
+            RelPath::parse("src/lib.rs")?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn payload_parsing_rejects_unsafe_paths() -> TestResult {
+        let json = mutate_review(MULTI_REVIEW, |value| {
+            *pointer_mut(value, "/prs/0/files/0/path")? = Value::String("../escape.rs".to_owned());
+            Ok(())
+        })?;
+
+        match StackReview::parse(&json) {
+            Err(ParseError::Json(error)) => {
+                assert!(error.to_string().contains("parent directory"));
+            }
+            Ok(_) => panic!("expected unsafe path rejection"),
+            Err(error) => panic!("expected unsafe path rejection, got {error}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn commit_shas_must_be_full_length() -> TestResult {
+        for length in [7usize, 39, 41, 63] {
+            let sha = "a".repeat(length);
             let json = mutate_review(MULTI_REVIEW, |value| {
-                *pointer_mut(value, "/prs/0/files/0/path")? = Value::String(path.to_owned());
+                *pointer_mut(value, "/prs/0/baseSha")? = Value::String(sha.clone());
+                *pointer_mut(value, "/prs/0/reviewedSha")? = Value::String(sha.clone());
                 Ok(())
             })?;
             let errors = review_errors(&json);
-            assert!(
-                errors.iter().any(|error| matches!(
-                    &error.kind,
-                    ValidationErrorKind::UnsafePath { path: reported, reason }
-                        if reported == path && *reason == expected
-                )),
-                "path {path:?} did not produce {expected:?}: {errors:?}"
-            );
+            let invalid_count = errors
+                .iter()
+                .filter(|error| matches!(&error.kind, ValidationErrorKind::InvalidSha { .. }))
+                .count();
+            assert_eq!(invalid_count, 2, "length {length} was not rejected");
+        }
+
+        let non_hex = "g".repeat(40);
+        let json = mutate_review(MULTI_REVIEW, |value| {
+            *pointer_mut(value, "/prs/0/baseSha")? = Value::String(non_hex.clone());
+            Ok(())
+        })?;
+        let errors = review_errors(&json);
+        assert!(
+            errors
+                .iter()
+                .any(|error| matches!(&error.kind, ValidationErrorKind::InvalidSha { .. }))
+        );
+
+        for sha in ["a".repeat(40), "b".repeat(64)] {
+            let json = mutate_review(MULTI_REVIEW, |value| {
+                *pointer_mut(value, "/prs/0/baseSha")? = Value::String(sha.clone());
+                *pointer_mut(value, "/prs/0/reviewedSha")? = Value::String(sha.clone());
+                Ok(())
+            })?;
+            let review = StackReview::parse(&json)?;
+            assert_eq!(review.prs()[0].base_sha, sha);
+            assert_eq!(review.prs()[0].reviewed_sha, sha);
         }
         Ok(())
     }
@@ -1564,7 +1675,8 @@ mod tests {
         let json = mutate_review(MULTI_REVIEW, |value| {
             *pointer_mut(value, "/prs/0/baseRef")? = Value::String("bad ref".to_owned());
             *pointer_mut(value, "/prs/0/headRef")? = Value::String("review/queue".to_owned());
-            *pointer_mut(value, "/prs/0/baseSha")? = Value::String("deadbeef".to_owned());
+            *pointer_mut(value, "/prs/0/baseSha")? =
+                Value::String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned());
             *pointer_mut(value, "/prs/0/reviewedSha")? = Value::String("review/queue".to_owned());
             Ok(())
         })?;
@@ -1586,18 +1698,29 @@ mod tests {
 
     #[test]
     fn invalid_remote_is_rejected() -> TestResult {
-        let json = mutate_review(MULTI_REVIEW, |value| {
-            *pointer_mut(value, "/stack/remote")? =
-                Value::String("https://github.com/example/replay".to_owned());
-            Ok(())
-        })?;
+        for invalid in [
+            "https://github.com/example/replay",
+            "git@github.com:example/replay",
+            "github.com/example/replay?tab=files",
+            "github.com/example/replay#readme",
+            "github.com\\example\\replay",
+            "github.com/example",
+            "github.com/example/replay/extra",
+        ] {
+            let json = mutate_review(MULTI_REVIEW, |value| {
+                *pointer_mut(value, "/stack/remote")? = Value::String(invalid.to_owned());
+                Ok(())
+            })?;
 
-        let errors = review_errors(&json);
-        assert!(errors.iter().any(|error| matches!(
-            &error.kind,
-            ValidationErrorKind::InvalidRemote { remote }
-                if remote == "https://github.com/example/replay"
-        )));
+            let errors = review_errors(&json);
+            assert!(
+                errors.iter().any(|error| matches!(
+                    &error.kind,
+                    ValidationErrorKind::InvalidRemote { remote } if remote == invalid
+                )),
+                "remote {invalid:?} was accepted: {errors:?}"
+            );
+        }
         Ok(())
     }
 
@@ -1788,6 +1911,24 @@ mod tests {
     }
 
     #[test]
+    fn directory_tree_rejects_manual_duplicate_paths() -> TestResult {
+        let review = StackReview::parse(MULTI_REVIEW)?;
+        let mut pr = review.prs()[0].clone();
+        let duplicate = pr.files[0].clone();
+        pr.files.push(duplicate);
+
+        match pr.directory_tree() {
+            Err(error) => assert!(matches!(
+                &error.kind,
+                ValidationErrorKind::DuplicateFilePath { path }
+                    if path == "crates/replay/src/transport.rs"
+            )),
+            Ok(_) => panic!("expected directory_tree to reject duplicate paths"),
+        }
+        Ok(())
+    }
+
+    #[test]
     fn directory_tree_is_deterministic_and_case_insensitive() -> TestResult {
         let review = StackReview::parse(ORDER_REVIEW)?;
         let pr = review.pull_request("p1").ok_or_else(|| missing("p1"))?;
@@ -1822,21 +1963,21 @@ mod tests {
         let review = StackReview::parse(MINIMAL_REVIEW)?;
         let tour = StackTour::parse(MINIMAL_TOUR)?;
 
-        let rebuilt_review = StackReview::new(review.stack.clone(), review.prs.clone())?;
+        let rebuilt_review = StackReview::new(review.stack().clone(), review.prs().to_vec())?;
         assert_eq!(rebuilt_review, review);
-        let rebuilt_tour = StackTour::new(tour.stack, tour.steps.clone())?;
+        let rebuilt_tour = StackTour::new(tour.stack(), tour.steps().to_vec())?;
         assert_eq!(rebuilt_tour, tour);
         let pair = SmartReview::new(rebuilt_review, rebuilt_tour)?;
-        assert_eq!(pair.review, review);
-        assert_eq!(pair.tour, tour);
+        assert_eq!(pair.review(), &review);
+        assert_eq!(pair.tour(), &tour);
 
-        let mut broken = review;
-        broken.prs[0].overview = "  ".to_owned();
-        assert!(StackReview::new(broken.stack, broken.prs).is_err());
+        let mut broken_pr = review.prs()[0].clone();
+        broken_pr.overview = "  ".to_owned();
+        assert!(StackReview::new(review.stack().clone(), vec![broken_pr]).is_err());
 
-        let mut broken_tour = tour;
-        broken_tour.steps[0].id.clear();
-        assert!(StackTour::new(broken_tour.stack, broken_tour.steps).is_err());
+        let mut broken_step = tour.steps()[0].clone();
+        broken_step.id.clear();
+        assert!(StackTour::new(tour.stack(), vec![broken_step]).is_err());
         Ok(())
     }
 

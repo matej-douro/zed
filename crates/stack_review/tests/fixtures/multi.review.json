@@ -12,9 +12,9 @@
       "number": 5001,
       "title": "Queue",
       "baseRef": "main",
-      "baseSha": "aaaaaaa",
+      "baseSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "headRef": "review/queue",
-      "reviewedSha": "bbbbbbb",
+      "reviewedSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
       "overview": "Batches uploads on the writer side.",
       "dirOverviews": {
         "crates": "Workspace changes for the queue.",
@@ -39,9 +39,9 @@
       "number": 5002,
       "title": "Wiring",
       "baseRef": "review/queue",
-      "baseSha": "bbbbbbb",
+      "baseSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
       "headRef": "review/wiring",
-      "reviewedSha": "ccccccc",
+      "reviewedSha": "cccccccccccccccccccccccccccccccccccccccc",
       "overview": "Starts the uploader from the session.",
       "dirOverviews": {
         "crates": "Workspace changes for the wiring.",

@@ -12,9 +12,9 @@
       "number": 7001,
       "title": "Tree ordering",
       "baseRef": "main",
-      "baseSha": "1111111",
+      "baseSha": "1111111111111111111111111111111111111111",
       "headRef": "review/tree",
-      "reviewedSha": "2222222",
+      "reviewedSha": "2222222222222222222222222222222222222222",
       "overview": "Exercises deterministic ordering.",
       "dirOverviews": {
         "docs": "Documentation.",
