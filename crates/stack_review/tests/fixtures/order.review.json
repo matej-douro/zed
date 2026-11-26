@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "stack": {
+    "number": 300,
+    "remote": "github.com/example/tree",
+    "baseRef": "main",
+    "headRef": "review/tree"
+  },
+  "prs": [
+    {
+      "id": "p1",
+      "number": 7001,
+      "title": "Tree ordering",
+      "baseRef": "main",
+      "baseSha": "1111111",
+      "headRef": "review/tree",
+      "reviewedSha": "2222222",
+      "overview": "Exercises deterministic ordering.",
+      "dirOverviews": {
+        "docs": "Documentation.",
+        "src": "Source.",
+        "src/lib": "Library modules."
+      },
+      "files": [
+        {
+          "path": "src/b.rs",
+          "status": "M",
+          "overview": "Second source file."
+        },
+        {
+          "path": "docs/Guide.md",
+          "status": "M",
+          "overview": "Capitalized guide."
+        },
+        {
+          "path": "src/lib/z.rs",
+          "status": "A",
+          "overview": "Nested source file."
+        },
+        {
+          "path": "docs/apple.md",
+          "status": "A",
+          "overview": "Lowercase doc."
+        },
+        {
+          "path": "README.md",
+          "status": "M",
+          "overview": "Root readme."
+        },
+        {
+          "path": "Zed.toml",
+          "status": "D",
+          "overview": "Root config."
+        },
+        {
+          "path": "src/a.rs",
+          "status": "M",
+          "overview": "First source file."
+        }
+      ]
+    }
+  ]
+}

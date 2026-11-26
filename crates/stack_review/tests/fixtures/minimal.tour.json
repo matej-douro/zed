@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "stack": 137,
+  "steps": [
+    {
+      "id": "s1",
+      "group": "Overview",
+      "label": "Single file",
+      "title": "One file, one idea",
+      "min": 1,
+      "pr": "p1",
+      "prose": ["Read `README.md`."],
+      "files": [
+        {
+          "pr": "p1",
+          "path": "README.md",
+          "note": "Start with the only file."
+        }
+      ]
+    }
+  ]
+}

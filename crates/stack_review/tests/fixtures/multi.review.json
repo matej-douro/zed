@@ -1,0 +1,67 @@
+{
+  "schemaVersion": 1,
+  "stack": {
+    "number": 200,
+    "remote": "github.com/example/replay",
+    "baseRef": "main",
+    "headRef": "review/stack"
+  },
+  "prs": [
+    {
+      "id": "p1",
+      "number": 5001,
+      "title": "Queue",
+      "baseRef": "main",
+      "baseSha": "aaaaaaa",
+      "headRef": "review/queue",
+      "reviewedSha": "bbbbbbb",
+      "overview": "Batches uploads on the writer side.",
+      "dirOverviews": {
+        "crates": "Workspace changes for the queue.",
+        "crates/replay": "The replay crate gains a queue.",
+        "crates/replay/src": "Transport and batch modules."
+      },
+      "files": [
+        {
+          "path": "crates/replay/src/transport.rs",
+          "status": "M",
+          "overview": "Submit becomes non-blocking."
+        },
+        {
+          "path": "crates/replay/src/batch.rs",
+          "status": "A",
+          "overview": "Defines the batch envelope."
+        }
+      ]
+    },
+    {
+      "id": "p2",
+      "number": 5002,
+      "title": "Wiring",
+      "baseRef": "review/queue",
+      "baseSha": "bbbbbbb",
+      "headRef": "review/wiring",
+      "reviewedSha": "ccccccc",
+      "overview": "Starts the uploader from the session.",
+      "dirOverviews": {
+        "crates": "Workspace changes for the wiring.",
+        "crates/replay": "The replay crate is reused.",
+        "crates/replay/src": "Transport is touched again.",
+        "crates/agent": "The agent crate gains replay startup.",
+        "crates/agent/src": "Session wiring lives here."
+      },
+      "files": [
+        {
+          "path": "crates/replay/src/transport.rs",
+          "status": "M",
+          "overview": "The same file, changed again."
+        },
+        {
+          "path": "crates/agent/src/session.rs",
+          "status": "M",
+          "overview": "Starts replay with the session."
+        }
+      ]
+    }
+  ]
+}

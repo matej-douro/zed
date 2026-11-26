@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "stack": {
+    "number": 137,
+    "remote": "github.com/example/replay",
+    "baseRef": "main",
+    "headRef": "review/stack"
+  },
+  "prs": [
+    {
+      "id": "p1",
+      "number": 4821,
+      "title": "Single file",
+      "baseRef": "main",
+      "baseSha": "1111111",
+      "headRef": "review/one",
+      "reviewedSha": "2222222",
+      "overview": "One root-level file changes.",
+      "files": [
+        {
+          "path": "README.md",
+          "status": "M",
+          "overview": "Documents the change."
+        }
+      ]
+    }
+  ]
+}

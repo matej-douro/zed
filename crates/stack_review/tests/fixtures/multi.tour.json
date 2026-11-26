@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "stack": 200,
+  "steps": [
+    {
+      "id": "s1",
+      "group": "Overview",
+      "label": "Stack",
+      "title": "Two PRs, one file",
+      "min": 1,
+      "pr": null,
+      "prose": ["Both PRs touch the transport."]
+    },
+    {
+      "id": "s2",
+      "group": "Review",
+      "label": "Transport",
+      "title": "Compare the two states",
+      "min": 2,
+      "pr": "p1",
+      "prose": ["Read the queue side, then the wiring side."],
+      "look": ["The send path"],
+      "files": [
+        {
+          "pr": "p1",
+          "path": "crates/replay/src/transport.rs",
+          "note": "The queue side."
+        },
+        {
+          "pr": "p2",
+          "path": "crates/replay/src/transport.rs",
+          "note": "The wiring side."
+        }
+      ],
+      "questions": [
+        {
+          "q": "Which side owns backpressure?",
+          "src": "#5001"
+        }
+      ]
+    }
+  ]
+}
