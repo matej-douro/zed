@@ -957,6 +957,7 @@ mod tests {
         px, size,
     };
     use gpui_wgpu::CosmicTextSystem;
+    use indoc::indoc;
     use project::{FakeFs, LocalProjectFlags};
     use serde_json::json;
     use settings::{DiffViewStyle, SettingsStore};
@@ -1858,6 +1859,74 @@ mod tests {
         );
     }
 
+    fn capture_and_assert_smart_review(
+        headless: &mut HeadlessAppContext,
+        window_handle: AnyWindowHandle,
+        path: &Path,
+    ) {
+        headless
+            .update_window(window_handle, |_, window, cx| {
+                drop(window.draw(cx));
+            })
+            .expect("draw Smart Review");
+        headless.run_until_parked();
+
+        let image = headless
+            .capture_screenshot(window_handle)
+            .expect("headless screenshot");
+        let opaque_black = image
+            .pixels()
+            .filter(|pixel| pixel.0[0] == 0 && pixel.0[1] == 0 && pixel.0[2] == 0)
+            .count();
+
+        let content_left = 0;
+        let content_right = image.width() * 3 / 5;
+        let content_top = image.height() / 4;
+        let content_bottom = image.height() * 3 / 4;
+        let mut content_colors = std::collections::HashMap::new();
+        for y in content_top..content_bottom {
+            for x in content_left..content_right {
+                let [red, green, blue, _] = image.get_pixel(x, y).0;
+                *content_colors.entry((red, green, blue)).or_insert(0usize) += 1;
+            }
+        }
+        let background = content_colors
+            .iter()
+            .max_by_key(|(_, count)| **count)
+            .map(|(color, _)| *color)
+            .expect("content region has pixels");
+        let meaningful = content_colors
+            .iter()
+            .filter(|(color, _)| **color != background)
+            .map(|(_, count)| *count)
+            .sum::<usize>();
+        let content_unique_colors = content_colors.len();
+        println!(
+            "headless SmartReview screenshot: {}x{}, opaque_black={opaque_black}, content_region={}x{}, meaningful={meaningful}, content_unique_colors={content_unique_colors}",
+            image.width(),
+            image.height(),
+            content_right - content_left,
+            content_bottom - content_top
+        );
+        assert!(
+            meaningful > 20_000,
+            "expected SmartReview editor content to paint pixels"
+        );
+        assert!(
+            content_unique_colors > 100,
+            "expected SmartReview editor content, not a blank region"
+        );
+
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create screenshot dir");
+        }
+        image.save(path).expect("save headless screenshot");
+        println!(
+            "saved headless SmartReview screenshot to {}",
+            path.display()
+        );
+    }
+
     #[test]
     #[ignore = "renders a PNG through the headless wgpu renderer; run explicitly"]
     fn render_smart_review_headless() {
@@ -1921,69 +1990,246 @@ mod tests {
                 .is_some_and(|active| active == review)
         }));
 
-        headless
-            .update_window(window_handle, |_, window, cx| {
-                drop(window.draw(cx));
-            })
-            .expect("draw Smart Review");
-        headless.run_until_parked();
-
-        let image = headless
-            .capture_screenshot(window_handle)
-            .expect("headless screenshot");
-        let opaque_black = image
-            .pixels()
-            .filter(|pixel| pixel.0[0] == 0 && pixel.0[1] == 0 && pixel.0[2] == 0)
-            .count();
-
-        let content_left = 0;
-        let content_right = image.width() * 3 / 5;
-        let content_top = image.height() / 4;
-        let content_bottom = image.height() * 3 / 4;
-        let mut content_colors = std::collections::HashMap::new();
-        for y in content_top..content_bottom {
-            for x in content_left..content_right {
-                let [red, green, blue, _] = image.get_pixel(x, y).0;
-                *content_colors.entry((red, green, blue)).or_insert(0usize) += 1;
-            }
-        }
-        let background = content_colors
-            .iter()
-            .max_by_key(|(_, count)| **count)
-            .map(|(color, _)| *color)
-            .expect("content region has pixels");
-        let meaningful = content_colors
-            .iter()
-            .filter(|(color, _)| **color != background)
-            .map(|(_, count)| *count)
-            .sum::<usize>();
-        let content_unique_colors = content_colors.len();
-        println!(
-            "headless SmartReview screenshot: {}x{}, opaque_black={opaque_black}, content_region={}x{}, meaningful={meaningful}, content_unique_colors={content_unique_colors}",
-            image.width(),
-            image.height(),
-            content_right - content_left,
-            content_bottom - content_top
-        );
-        assert!(
-            meaningful > 20_000,
-            "expected SmartReview editor content to paint pixels"
-        );
-        assert!(
-            content_unique_colors > 100,
-            "expected SmartReview editor content, not a blank region"
-        );
-
         let path = std::env::var_os("SMART_REVIEW_HEADLESS_SCREENSHOT")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("target/smart-review-headless.png"));
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("create screenshot dir");
+        capture_and_assert_smart_review(&mut headless, window_handle, &path);
+    }
+
+    fn headless_real_fs_app_state(cx: &mut App) -> Arc<AppState> {
+        let test_state = AppState::test(cx);
+        let real_fs: Arc<dyn fs::Fs> = fs::RealFs::new(None, cx.background_executor().clone());
+        <dyn fs::Fs>::set_global(real_fs.clone(), cx);
+        Arc::new(AppState {
+            languages: test_state.languages.clone(),
+            client: test_state.client.clone(),
+            user_store: test_state.user_store.clone(),
+            workspace_store: test_state.workspace_store.clone(),
+            fs: real_fs,
+            build_window_options: test_state.build_window_options,
+            node_runtime: test_state.node_runtime.clone(),
+            session: test_state.session.clone(),
+        })
+    }
+
+    #[test]
+    #[ignore = "renders a PNG through the headless wgpu renderer; run explicitly"]
+    fn render_git_backed_smart_review_headless() {
+        let base_text = indoc! {r#"
+            use std::time::Duration;
+
+            pub struct Transport {
+                retries: u32,
+            }
+
+            impl Transport {
+                pub fn new() -> Self {
+                    Self { retries: 1 }
+                }
+
+                pub fn retry_delay(&self) -> Duration {
+                    Duration::from_millis(100)
+                }
+            }
+        "#};
+        let reviewed_text = indoc! {r#"
+            use std::time::Duration;
+
+            pub struct Transport {
+                retries: u32,
+                backoff: Duration,
+            }
+
+            impl Transport {
+                pub fn new() -> Self {
+                    Self {
+                        retries: 3,
+                        backoff: Duration::from_millis(100),
+                    }
+                }
+
+                pub fn with_retries(mut self, retries: u32) -> Self {
+                    self.retries = retries;
+                    self
+                }
+
+                pub fn retry_delay(&self, attempt: u32) -> Duration {
+                    self.backoff * 2u32.saturating_pow(attempt)
+                }
+            }
+        "#};
+        let added_text = "pub const DEFAULT_RETRIES: u32 = 3;\n";
+
+        let tree = util::test::TempTree::new(json!({
+            "project": {
+                ".git": {},
+                "transport.rs": base_text,
+            }
+        }));
+        let root = tree.path().join("project");
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-m", "base"]);
+        let base_sha = git(&root, &["rev-parse", "HEAD"]);
+
+        write_worktree_file(&root, "transport.rs", reviewed_text);
+        write_worktree_file(&root, "config.rs", added_text);
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-m", "reviewed"]);
+        let reviewed_sha = git(&root, &["rev-parse", "HEAD"]);
+
+        let text_system = Arc::new(CosmicTextSystem::new("sans"));
+        let mut headless = HeadlessAppContext::with_platform(text_system, Arc::new(Assets), || {
+            gpui_platform::current_headless_renderer()
+        });
+        headless.allow_parking();
+
+        let app_state = headless.update(headless_real_fs_app_state);
+        let project = headless.update(|cx| {
+            Project::local(
+                app_state.client.clone(),
+                app_state.node_runtime.clone(),
+                app_state.user_store.clone(),
+                app_state.languages.clone(),
+                app_state.fs.clone(),
+                None,
+                LocalProjectFlags {
+                    init_worktree_trust: false,
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        let window = headless
+            .open_window(size(px(1280.0), px(800.0)), |window, cx| {
+                cx.new(|cx| Workspace::new(None, project.clone(), app_state.clone(), window, cx))
+            })
+            .expect("headless window");
+        headless.run_until_parked();
+
+        let workspace = window.root(&mut headless).expect("window root");
+        let window_handle: AnyWindowHandle = window.into();
+
+        let setup_done = Rc::new(RefCell::new(false));
+        headless.update(|cx| {
+            let project = project.clone();
+            let root = root.clone();
+            let setup_done = setup_done.clone();
+            cx.spawn(async move |cx| {
+                project
+                    .update(cx, |project, cx| project.create_worktree(&root, true, cx))
+                    .await
+                    .expect("create real Git worktree");
+                project
+                    .update(cx, |project, cx| project.git_scans_complete(cx))
+                    .await;
+                *setup_done.borrow_mut() = true;
+            })
+            .detach();
+        });
+        for _ in 0..500 {
+            headless.run_until_parked();
+            if *setup_done.borrow() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        image.save(&path).expect("save headless screenshot");
-        println!(
-            "saved headless SmartReview screenshot to {}",
-            path.display()
+        assert!(
+            *setup_done.borrow(),
+            "real Git project setup should complete"
+        );
+
+        let review = review_model(vec![pull_request(
+            "p1",
+            101,
+            &base_sha,
+            &reviewed_sha,
+            vec![
+                changed_file("config.rs", stack_review::FileStatus::Added),
+                changed_file("transport.rs", stack_review::FileStatus::Modified),
+            ],
+        )]);
+        let review_slot = Rc::new(RefCell::new(None));
+        headless
+            .update_window(window_handle, |_, window, cx| {
+                let task = workspace.update(cx, |workspace, cx| {
+                    SmartReview::open_review(review, "p1", workspace.weak_handle(), window, cx)
+                });
+                let review_slot = review_slot.clone();
+                cx.spawn(async move |_cx| {
+                    let result = task.await.map_err(|error| format!("{error:#}"));
+                    *review_slot.borrow_mut() = Some(result);
+                })
+                .detach();
+            })
+            .expect("open Git-backed Smart Review update");
+        for _ in 0..500 {
+            headless.run_until_parked();
+            if review_slot.borrow().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let review_result = review_slot.borrow();
+        let review = review_result
+            .as_ref()
+            .expect("Git-backed Smart Review should open headlessly")
+            .as_ref()
+            .unwrap_or_else(|error| panic!("Git-backed Smart Review failed: {error}"))
+            .clone();
+        assert!(headless.update(|cx| {
+            workspace
+                .read(cx)
+                .active_item_as::<SmartReview>(cx)
+                .is_some_and(|active| active == review)
+        }));
+
+        let (label, files) = headless.update(|cx| {
+            review.read_with(cx, |review, cx| {
+                let rhs_editor = review.editor.read(cx).rhs_editor();
+                let multibuffer = rhs_editor.read(cx).buffer().read(cx);
+                let snapshot = multibuffer.snapshot(cx);
+                let mut files = multibuffer
+                    .all_buffers()
+                    .into_iter()
+                    .map(|buffer| {
+                        let buffer_id = buffer.read(cx).remote_id();
+                        let path = snapshot
+                            .path_for_buffer(buffer_id)
+                            .expect("buffer has a path")
+                            .path
+                            .as_unix_str()
+                            .to_owned();
+                        let diff = multibuffer.diff_for(buffer_id).expect("buffer has a diff");
+                        (
+                            path,
+                            diff.read(cx).base_text_string(cx).unwrap_or_default(),
+                            buffer.read(cx).snapshot().text(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                files.sort_by(|left, right| left.0.cmp(&right.0));
+                (review.provenance_label(), files)
+            })
+        });
+        assert!(label.contains(short_sha(&base_sha)), "{label}");
+        assert!(label.contains(short_sha(&reviewed_sha)), "{label}");
+        assert_eq!(
+            files,
+            vec![
+                ("config.rs".into(), String::new(), added_text.into()),
+                (
+                    "transport.rs".into(),
+                    base_text.into(),
+                    reviewed_text.into()
+                ),
+            ]
+        );
+
+        capture_and_assert_smart_review(
+            &mut headless,
+            window_handle,
+            Path::new("/workspace/opendesign-review/git-backed-smart-review-gpui.png"),
         );
     }
 }
