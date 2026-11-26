@@ -658,12 +658,20 @@ fn status_color(status: SmartReviewFileStatus) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{AnyWindowHandle, BorrowAppContext, TestAppContext, VisualTestContext};
-    use project::FakeFs;
+    use assets::Assets;
+    use gpui::{
+        AnyWindowHandle, BorrowAppContext, HeadlessAppContext, TestAppContext, VisualTestContext,
+        px, size,
+    };
+    use gpui_wgpu::CosmicTextSystem;
+    use project::{FakeFs, LocalProjectFlags};
     use serde_json::json;
     use settings::{DiffViewStyle, SettingsStore};
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+    use std::rc::Rc;
     use util::path;
-    use workspace::MultiWorkspace;
+    use workspace::{AppState, MultiWorkspace};
 
     fn init_test(cx: &mut TestAppContext, diff_view_style: DiffViewStyle) {
         cx.update(|cx| {
@@ -1025,6 +1033,109 @@ mod tests {
                     workspace.active_item_as::<SmartReview>(cx)
                 })
                 .is_none()
+        );
+    }
+
+    #[test]
+    #[ignore = "renders a PNG through the headless wgpu renderer; run explicitly"]
+    fn render_smart_review_headless() {
+        let text_system = Arc::new(CosmicTextSystem::new("sans"));
+        let mut headless = HeadlessAppContext::with_platform(text_system, Arc::new(Assets), || {
+            gpui_platform::current_headless_renderer()
+        });
+
+        let app_state = headless.update(|cx| AppState::test(cx));
+        let project = headless.update(|cx| {
+            Project::local(
+                app_state.client.clone(),
+                app_state.node_runtime.clone(),
+                app_state.user_store.clone(),
+                app_state.languages.clone(),
+                app_state.fs.clone(),
+                None,
+                LocalProjectFlags {
+                    init_worktree_trust: false,
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        let window = headless
+            .open_window(size(px(1280.0), px(800.0)), |window, cx| {
+                cx.new(|cx| Workspace::new(None, project, app_state.clone(), window, cx))
+            })
+            .expect("headless window");
+        headless.run_until_parked();
+
+        let workspace = window.root(&mut headless).expect("window root");
+        let window_handle: AnyWindowHandle = window.into();
+
+        let (payload, content) = SmartReview::fixture();
+        let review_slot = Rc::new(RefCell::new(None));
+        headless
+            .update_window(window_handle, |_, window, cx| {
+                let task = workspace.update(cx, |workspace, cx| {
+                    SmartReview::open(payload, content, workspace.weak_handle(), window, cx)
+                });
+                let review_slot = review_slot.clone();
+                cx.spawn(async move |_cx| {
+                    if let Ok(review) = task.await {
+                        *review_slot.borrow_mut() = Some(review);
+                    }
+                })
+                .detach();
+            })
+            .expect("open Smart Review update");
+        headless.run_until_parked();
+
+        let review = review_slot
+            .borrow()
+            .clone()
+            .expect("Smart Review should open headlessly");
+        assert!(headless.update(|cx| {
+            workspace
+                .read(cx)
+                .active_item_as::<SmartReview>(cx)
+                .is_some_and(|active| active == review)
+        }));
+
+        headless
+            .update_window(window_handle, |_, window, cx| {
+                drop(window.draw(cx));
+            })
+            .expect("draw Smart Review");
+        headless.run_until_parked();
+
+        let image = headless
+            .capture_screenshot(window_handle)
+            .expect("headless screenshot");
+        let pixels = image
+            .pixels()
+            .map(|pixel| u32::from_be_bytes(pixel.0))
+            .collect::<Vec<_>>();
+        let non_black = pixels.iter().filter(|pixel| **pixel != 0xff000000).count();
+        let unique_colors = pixels
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        println!(
+            "headless SmartReview screenshot: {}x{}, non_black={non_black}, unique_colors={unique_colors}",
+            image.width(),
+            image.height()
+        );
+        assert!(non_black > 10_000, "expected rendered SmartReview pixels");
+        assert!(unique_colors > 10, "expected more than a blank frame");
+
+        let path = std::env::var_os("SMART_REVIEW_HEADLESS_SCREENSHOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("target/smart-review-headless.png"));
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create screenshot dir");
+        }
+        image.save(&path).expect("save headless screenshot");
+        println!(
+            "saved headless SmartReview screenshot to {}",
+            path.display()
         );
     }
 }
