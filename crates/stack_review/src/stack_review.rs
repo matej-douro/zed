@@ -16,7 +16,8 @@
 //! `reviewed_sha` is deliberately not a branch tip and is not required to equal
 //! the tip of `head_ref`. The payload may be committed on top of the reviewed
 //! branch (for example in an ignored metadata path), so the branch tip includes
-//! the payload itself. Freshness resolution belongs to the future git loader,
+//! the payload itself. The Git-backed Smart Review loader reads content from
+//! `base_sha` and `reviewed_sha`. Freshness resolution remains a later layer,
 //! which must use the commit graph rather than raw ref equality.
 //!
 //! # Entry points
@@ -262,7 +263,7 @@ pub struct PullRequest {
     pub head_ref: String,
     /// The commit that pins the code snapshot described by `overview`,
     /// `dir_overviews`, and the file overviews. Freshness relative to
-    /// `head_ref` is resolved by the future git loader, not here.
+    /// `head_ref` is resolved by a later review layer, not here.
     pub reviewed_sha: String,
     /// Required prose for the PR node.
     pub overview: String,
