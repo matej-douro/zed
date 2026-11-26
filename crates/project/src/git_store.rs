@@ -10594,6 +10594,42 @@ impl Repository {
         })
     }
 
+    /// Loads exact file text from a revision without computing blame or scanning history.
+    ///
+    /// Like [`Self::load_blob_content`], this bypasses the serial git job queue and
+    /// shares the repository's object-read limit with other content-addressed reads.
+    /// Only local repositories and text blobs are supported; non-blob entries such
+    /// as submodules are rejected.
+    pub fn load_revision_text(
+        &self,
+        path: RepoPath,
+        revision: String,
+        cx: &App,
+    ) -> Task<Result<String>> {
+        let repository_state = self.repository_state.clone();
+        let object_read_limiter = self.object_read_limiter.clone();
+        cx.background_spawn(async move {
+            let _permit = object_read_limiter.acquire_arc().await;
+            match repository_state.await.map_err(|err| anyhow::anyhow!(err))? {
+                RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+                    let mut contents = backend
+                        .load_revisions(vec![format!("{revision}:{}", path.as_unix_str())])
+                        .await?;
+                    let content = contents.pop().flatten().with_context(|| {
+                        format!(
+                            "`{}` is not a text blob at revision {revision} (missing, type change, or submodule)",
+                            path.as_unix_str()
+                        )
+                    })?;
+                    decode_git_text(content)
+                }
+                RepositoryState::Remote(_) => {
+                    bail!("cannot load revision text for a remote repository")
+                }
+            }
+        })
+    }
+
     /// Bypasses the serial git job queue: blobs are content-addressed, so this read
     /// doesn't depend on the status snapshot, and a diff issues one per changed file.
     fn load_blob_content(&self, oid: Oid, cx: &App) -> Task<Result<String>> {
@@ -12515,6 +12551,51 @@ mod tests {
         let repository =
             project.read_with(cx, |project, cx| project.active_repository(cx).unwrap());
         (fs, project, repository)
+    }
+
+    #[gpui::test]
+    async fn test_load_revision_text_reads_only_the_requested_blob(cx: &mut TestAppContext) {
+        use util::path;
+
+        init_test(cx);
+        let (fs, _, repository) =
+            setup_repository(cx, &[("a.txt", "a.txt at HEAD\n".into())]).await;
+        fs.with_git_state(Path::new(path!("/project/.git")), false, |state| {
+            state.load_revisions_calls.clear();
+        })
+        .expect("clear revision calls");
+
+        let content = repository
+            .update(cx, |repository, cx| {
+                repository.load_revision_text(repo_path("a.txt"), "HEAD".into(), cx)
+            })
+            .await
+            .expect("load revision text without blame data");
+        assert_eq!(content, "a.txt at HEAD\n");
+
+        let missing = repository
+            .update(cx, |repository, cx| {
+                repository.load_revision_text(repo_path("missing.txt"), "HEAD".into(), cx)
+            })
+            .await;
+        let missing = missing.expect_err("missing path should fail");
+        assert!(
+            missing.to_string().contains("not a text blob"),
+            "unexpected error: {missing:#}"
+        );
+
+        let calls = fs
+            .with_git_state(Path::new(path!("/project/.git")), false, |state| {
+                std::mem::take(&mut state.load_revisions_calls)
+            })
+            .expect("read revision calls");
+        assert_eq!(
+            calls,
+            vec![
+                vec!["HEAD:a.txt".to_owned()],
+                vec!["HEAD:missing.txt".to_owned()],
+            ]
+        );
     }
 
     #[gpui::test]
