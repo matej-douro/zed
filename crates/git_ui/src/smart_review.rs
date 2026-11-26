@@ -5,18 +5,25 @@ use editor::{
     Editor, EditorEvent, EditorSettings, HiddenDiffHunkRenderer, MultiBuffer, SplittableEditor,
     multibuffer_context_lines,
 };
+use git::{
+    Oid,
+    repository::RepoPath,
+    status::{DiffTreeType, TreeDiffStatus},
+};
 use gpui::{
     App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, FocusHandle, Focusable,
     IntoElement, Render, SharedString, Subscription, Task, WeakEntity, Window, actions, div,
 };
 use language::{Buffer, Capability, OffsetRangeExt as _, Point};
 use multi_buffer::PathKey;
-use project::Project;
+use project::{Project, git_store::Repository};
 use settings::Settings;
+use stack_review::{FileStatus as StackFileStatus, SmartReview as StackReviewModel};
 use std::{
     any::{Any, TypeId},
     ops::Range,
     path::Path,
+    str::FromStr as _,
     sync::Arc,
 };
 use ui::{DiffStat, prelude::*};
@@ -32,15 +39,27 @@ actions!(smart_review, [DeploySmartReviewFixture]);
 pub struct SmartReviewPayload {
     pub stack_number: u64,
     pub remote: String,
-    /// Ref intended for the future git loader. This slice does not resolve it.
-    pub base: String,
-    /// Ref intended for the future git loader. This slice does not resolve it.
-    pub head: String,
     pub pull_request: SmartReviewPullRequest,
+    pub provenance: SmartReviewProvenance,
+}
+
+/// Where the revision text in a [`SmartReviewPayload`] comes from.
+#[derive(Clone, Debug)]
+pub enum SmartReviewProvenance {
+    Fixture {
+        base_ref: String,
+        head_ref: String,
+    },
+    Git {
+        base_sha: String,
+        reviewed_sha: String,
+    },
 }
 
 #[derive(Clone, Debug)]
 pub struct SmartReviewPullRequest {
+    /// Stable PR key from the validated stack review.
+    pub id: String,
     pub number: u64,
     pub title: String,
     pub overview: String,
@@ -94,14 +113,14 @@ struct SmartReviewFileView {
     deletions: u32,
 }
 
-/// Read-only review for a single PR, backed by fixture-provided revision text.
-/// Excerpts are keyed by repo path, so a future multi-PR payload must namespace
-/// paths per PR before sharing one diff view.
+/// Read-only review for a single PR. Revision text comes either from fixture
+/// content or from exact Git commits, never from the worktree.
 pub struct SmartReview {
     stack_number: u64,
     pull_request_number: u64,
     pull_request_title: String,
     pull_request_overview: String,
+    provenance: SmartReviewProvenance,
     files: Vec<SmartReviewFileView>,
     editor: Entity<SplittableEditor>,
     _editor_event_subscription: Subscription,
@@ -123,9 +142,7 @@ impl SmartReview {
         );
     }
 
-    /// Opens a single-PR review. This slice takes fixture-provided revision text;
-    /// excerpts are keyed by repo path only, so a future multi-PR payload must
-    /// namespace paths per PR before sharing one diff view.
+    /// Opens a single-PR review from fixture-provided revision text.
     pub fn open(
         payload: SmartReviewPayload,
         content: SmartReviewContent,
@@ -137,23 +154,99 @@ impl SmartReview {
             let project = workspace.update(cx, |workspace, _| workspace.project().clone())?;
             let context_lines = cx.update(|_window, cx| multibuffer_context_lines(cx))?;
             let loaded = Self::load_fixture_content(&payload, &content, &project, cx).await?;
-            let files = loaded.iter().map(file_view).collect::<Vec<_>>();
+            Self::open_loaded(payload, loaded, project, workspace, context_lines, cx).await
+        })
+    }
 
-            let review =
-                workspace.update_in(cx, |workspace, window, cx| -> Result<Entity<Self>> {
-                    let workspace_entity = cx.entity();
-                    let review = cx
-                        .new(|cx| Self::new(payload, files, project, workspace_entity, window, cx));
-                    review.update(cx, |review, cx| review.add_files(loaded, context_lines, cx))?;
+    /// Opens one explicitly selected PR from a validated stack review, loading
+    /// revision text from the PR's exact base and reviewed commits.
+    pub fn open_review(
+        review: StackReviewModel,
+        pull_request_id: impl Into<String>,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Entity<Self>>> {
+        let pull_request_id = pull_request_id.into();
+        window.spawn(cx, async move |cx| {
+            let payload = Self::payload_from_review(&review, &pull_request_id)?;
+            let project = workspace.update(cx, |workspace, _| workspace.project().clone())?;
+            let context_lines = cx.update(|_window, cx| multibuffer_context_lines(cx))?;
+            let loaded = Self::load_git_content(&payload, &project, cx).await?;
+            Self::open_loaded(payload, loaded, project, workspace, context_lines, cx).await
+        })
+    }
 
-                    workspace.active_pane().update(cx, |pane, cx| {
-                        pane.add_item(Box::new(review.clone()), true, true, None, window, cx);
-                    });
+    async fn open_loaded(
+        payload: SmartReviewPayload,
+        loaded: Vec<LoadedFile>,
+        project: Entity<Project>,
+        workspace: WeakEntity<Workspace>,
+        context_lines: u32,
+        cx: &mut AsyncApp,
+    ) -> Result<Entity<Self>> {
+        let files = loaded.iter().map(file_view).collect::<Vec<_>>();
+        let review =
+            workspace.update_in(cx, |workspace, window, cx| -> Result<Entity<Self>> {
+                let workspace_entity = cx.entity();
+                let review =
+                    cx.new(|cx| Self::new(payload, files, project, workspace_entity, window, cx));
+                review.update(cx, |review, cx| review.add_files(loaded, context_lines, cx))?;
 
-                    Ok(review)
-                })??;
+                workspace.active_pane().update(cx, |pane, cx| {
+                    pane.add_item(Box::new(review.clone()), true, true, None, window, cx);
+                });
 
-            Ok(review)
+                Ok(review)
+            })??;
+        Ok(review)
+    }
+
+    fn payload_from_review(
+        review: &StackReviewModel,
+        pull_request_id: &str,
+    ) -> Result<SmartReviewPayload> {
+        if pull_request_id.trim().is_empty() {
+            bail!("Smart Review requires a PR id");
+        }
+
+        let stack_review = review.review();
+        let stack = stack_review.stack();
+        let pull_request = stack_review
+            .pull_request(pull_request_id)
+            .with_context(|| {
+                format!(
+                    "Smart Review stack #{} has no PR `{pull_request_id}`",
+                    stack.number
+                )
+            })?;
+
+        Ok(SmartReviewPayload {
+            stack_number: stack.number,
+            remote: stack.remote.clone(),
+            pull_request: SmartReviewPullRequest {
+                id: pull_request.id.clone(),
+                number: pull_request.number,
+                title: pull_request.title.clone(),
+                overview: pull_request.overview.clone(),
+                files: pull_request
+                    .files
+                    .iter()
+                    .map(|file| SmartReviewFile {
+                        path: file.path.as_str().to_owned(),
+                        status: match file.status {
+                            StackFileStatus::Added => SmartReviewFileStatus::Added,
+                            StackFileStatus::Modified => SmartReviewFileStatus::Modified,
+                            StackFileStatus::Deleted => SmartReviewFileStatus::Deleted,
+                        },
+                        overview: file.overview.clone(),
+                    })
+                    .collect(),
+            },
+            provenance: SmartReviewProvenance::Git {
+                base_sha: pull_request.base_sha.clone(),
+                reviewed_sha: pull_request.reviewed_sha.clone(),
+            },
         })
     }
 
@@ -163,14 +256,14 @@ impl SmartReview {
         project: &Entity<Project>,
         cx: &mut AsyncApp,
     ) -> Result<Vec<LoadedFile>> {
+        if !matches!(payload.provenance, SmartReviewProvenance::Fixture { .. }) {
+            bail!("Smart Review fixture loader was given Git provenance");
+        }
         if payload.stack_number == 0 {
             bail!("Smart Review payload has no stack number");
         }
         if payload.remote.trim().is_empty() {
             bail!("Smart Review payload has no remote");
-        }
-        if payload.base.trim().is_empty() || payload.head.trim().is_empty() {
-            bail!("Smart Review payload has an empty base or head ref");
         }
         if payload.pull_request.overview.trim().is_empty() {
             bail!("Smart Review PR is missing an overview");
@@ -189,58 +282,24 @@ impl SmartReview {
         let language_registry = project.read_with(cx, |project, _| project.languages().clone());
         let mut loaded = Vec::with_capacity(payload.pull_request.files.len());
 
-        for (index, file) in payload.pull_request.files.iter().enumerate() {
+        for file in &payload.pull_request.files {
             if file.overview.trim().is_empty() {
                 bail!("Smart Review file {} is missing an overview", file.path);
             }
             let file_content = content_by_path
                 .remove(file.path.as_str())
                 .with_context(|| format!("missing Smart Review content for path {}", file.path))?;
-            let path = RelPath::new(Path::new(&file.path), PathStyle::Unix)
-                .with_context(|| format!("invalid Smart Review path {}", file.path))?;
-            let path_key = PathKey::with_sort_prefix(index as u64, path.into_owned().into());
-
-            let language = language_registry
-                .load_language_for_file_path(Path::new(&file.path))
-                .await
-                .log_err();
-
-            let base_buffer = cx.new(|cx| {
-                let mut buffer = Buffer::local(file_content.base_text.as_str(), cx);
-                buffer.set_capability(Capability::ReadOnly, cx);
-                buffer.set_language(language.clone(), cx);
-                buffer
-            });
-            let head_buffer = cx.new(|cx| {
-                let mut buffer = Buffer::local(file_content.head_text.as_str(), cx);
-                buffer.set_capability(Capability::ReadOnly, cx);
-                buffer.set_language(language, cx);
-                buffer
-            });
-
-            let diff = build_fixture_diff(&base_buffer, &head_buffer, cx).await?;
-            let (additions, deletions) = diff.read_with(cx, |diff, _| diff.changed_row_counts());
-
-            let head_snapshot = head_buffer.read_with(cx, |buffer, _| buffer.snapshot());
-            let mut excerpt_ranges = diff.read_with(cx, |diff, cx| {
-                diff.snapshot(cx)
-                    .hunks(&head_snapshot)
-                    .map(|hunk| hunk.buffer_range.to_point(&head_snapshot))
-                    .collect::<Vec<_>>()
-            });
-            if excerpt_ranges.is_empty() {
-                excerpt_ranges.push(Point::zero()..head_snapshot.max_point());
-            }
-
-            loaded.push(LoadedFile {
-                file: file.clone(),
-                path_key,
-                head_buffer,
-                diff,
-                excerpt_ranges,
-                additions,
-                deletions,
-            });
+            loaded.push(
+                Self::build_loaded_file(
+                    file,
+                    payload.pull_request.number,
+                    file_content.base_text.clone(),
+                    file_content.head_text.clone(),
+                    &language_registry,
+                    cx,
+                )
+                .await?,
+            );
         }
 
         if let Some(path) = content_by_path.keys().next() {
@@ -248,6 +307,160 @@ impl SmartReview {
         }
 
         Ok(loaded)
+    }
+
+    async fn load_git_content(
+        payload: &SmartReviewPayload,
+        project: &Entity<Project>,
+        cx: &mut AsyncApp,
+    ) -> Result<Vec<LoadedFile>> {
+        let SmartReviewProvenance::Git {
+            base_sha,
+            reviewed_sha,
+        } = &payload.provenance
+        else {
+            bail!("Smart Review Git loader was given fixture provenance");
+        };
+        let base_revision = Oid::from_str(base_sha)
+            .with_context(|| format!("invalid Smart Review base SHA `{base_sha}`"))?;
+        let reviewed_revision = Oid::from_str(reviewed_sha)
+            .with_context(|| format!("invalid Smart Review reviewed SHA `{reviewed_sha}`"))?;
+        let repository = project
+            .read_with(cx, |project, cx| project.active_repository(cx))
+            .context("Smart Review requires an active Git repository")?;
+
+        let tree_diff = repository
+            .update(cx, |repository, cx| {
+                repository.diff_tree(
+                    DiffTreeType::Since {
+                        base: base_sha.clone().into(),
+                        head: reviewed_sha.clone().into(),
+                    },
+                    cx,
+                )
+            })
+            .await
+            .with_context(|| format!("failed to diff {base_sha}..{reviewed_sha}"))??;
+
+        let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+        let mut loaded = Vec::with_capacity(payload.pull_request.files.len());
+        let mut listed_paths = std::collections::HashSet::<RepoPath>::default();
+
+        for file in &payload.pull_request.files {
+            let repo_path = RepoPath::new(&file.path)
+                .with_context(|| format!("invalid Smart Review path {}", file.path))?;
+            if !listed_paths.insert(repo_path.clone()) {
+                bail!("Smart Review PR lists file {} more than once", file.path);
+            }
+            let status = tree_diff.entries.get(&repo_path).with_context(|| {
+                format!(
+                    "PR #{} does not change `{}` between {base_sha} and {reviewed_sha}",
+                    payload.pull_request.number, file.path
+                )
+            })?;
+            validate_tree_status(file, status, base_sha, reviewed_sha)?;
+
+            let (base_text, head_text) = match file.status {
+                SmartReviewFileStatus::Added => (
+                    String::new(),
+                    load_revision_text(&repository, &repo_path, reviewed_revision, cx).await?,
+                ),
+                SmartReviewFileStatus::Modified => {
+                    let base_text =
+                        load_revision_text(&repository, &repo_path, base_revision, cx).await?;
+                    let head_text =
+                        load_revision_text(&repository, &repo_path, reviewed_revision, cx).await?;
+                    (base_text, head_text)
+                }
+                SmartReviewFileStatus::Deleted => {
+                    let base_text =
+                        load_revision_text(&repository, &repo_path, base_revision, cx).await?;
+                    (base_text, String::new())
+                }
+            };
+
+            loaded.push(
+                Self::build_loaded_file(
+                    file,
+                    payload.pull_request.number,
+                    base_text,
+                    head_text,
+                    &language_registry,
+                    cx,
+                )
+                .await?,
+            );
+        }
+
+        if let Some((path, _)) = tree_diff
+            .entries
+            .iter()
+            .find(|(path, _)| !listed_paths.contains(*path))
+        {
+            bail!(
+                "PR #{} does not list changed path `{}` between {base_sha} and {reviewed_sha}",
+                payload.pull_request.number,
+                path.as_unix_str()
+            );
+        }
+
+        Ok(loaded)
+    }
+
+    async fn build_loaded_file(
+        file: &SmartReviewFile,
+        pull_request_number: u64,
+        base_text: String,
+        head_text: String,
+        language_registry: &Arc<language::LanguageRegistry>,
+        cx: &mut AsyncApp,
+    ) -> Result<LoadedFile> {
+        let path = RelPath::new(Path::new(&file.path), PathStyle::Unix)
+            .with_context(|| format!("invalid Smart Review path {}", file.path))?;
+        // PR numbers are unique within a validated stack review, so using one as
+        // the sort prefix keeps the same path distinct across PRs.
+        let path_key = PathKey::with_sort_prefix(pull_request_number, path.into_owned().into());
+        let language = language_registry
+            .load_language_for_file_path(Path::new(&file.path))
+            .await
+            .log_err();
+
+        let base_buffer = cx.new(|cx| {
+            let mut buffer = Buffer::local(base_text.as_str(), cx);
+            buffer.set_capability(Capability::ReadOnly, cx);
+            buffer.set_language(language.clone(), cx);
+            buffer
+        });
+        let head_buffer = cx.new(|cx| {
+            let mut buffer = Buffer::local(head_text.as_str(), cx);
+            buffer.set_capability(Capability::ReadOnly, cx);
+            buffer.set_language(language, cx);
+            buffer
+        });
+
+        let diff = build_diff(&base_buffer, &head_buffer, cx).await?;
+        let (additions, deletions) = diff.read_with(cx, |diff, _| diff.changed_row_counts());
+
+        let head_snapshot = head_buffer.read_with(cx, |buffer, _| buffer.snapshot());
+        let mut excerpt_ranges = diff.read_with(cx, |diff, cx| {
+            diff.snapshot(cx)
+                .hunks(&head_snapshot)
+                .map(|hunk| hunk.buffer_range.to_point(&head_snapshot))
+                .collect::<Vec<_>>()
+        });
+        if excerpt_ranges.is_empty() {
+            excerpt_ranges.push(Point::zero()..head_snapshot.max_point());
+        }
+
+        Ok(LoadedFile {
+            file: file.clone(),
+            path_key,
+            head_buffer,
+            diff,
+            excerpt_ranges,
+            additions,
+            deletions,
+        })
     }
 
     fn new(
@@ -287,6 +500,7 @@ impl SmartReview {
         let SmartReviewPayload {
             stack_number,
             pull_request,
+            provenance,
             ..
         } = payload;
         let SmartReviewPullRequest {
@@ -301,6 +515,7 @@ impl SmartReview {
             pull_request_number: number,
             pull_request_title: title,
             pull_request_overview: overview,
+            provenance,
             files,
             editor,
             _editor_event_subscription: editor_event_subscription,
@@ -347,6 +562,20 @@ impl SmartReview {
             }
         }
         Ok(())
+    }
+
+    fn provenance_label(&self) -> String {
+        match &self.provenance {
+            SmartReviewProvenance::Fixture { .. } => "fixture content · refs not resolved".into(),
+            SmartReviewProvenance::Git {
+                base_sha,
+                reviewed_sha,
+            } => format!(
+                "Git content · base {} → reviewed {}",
+                short_sha(base_sha),
+                short_sha(reviewed_sha)
+            ),
+        }
     }
 
     /// In-memory fixture content for the single-PR slice. The payload refs are
@@ -400,9 +629,12 @@ impl Transport {
         let payload = SmartReviewPayload {
             stack_number: 137,
             remote: "github.com/zed-industries/zed".into(),
-            base: "main".into(),
-            head: "feature/retry-backoff".into(),
+            provenance: SmartReviewProvenance::Fixture {
+                base_ref: "main".into(),
+                head_ref: "feature/retry-backoff".into(),
+            },
             pull_request: SmartReviewPullRequest {
+                id: "fixture-pr".into(),
                 number: 4821,
                 title: "Add exponential backoff to transport retries".into(),
                 overview: "This PR replaces the fixed retry delay with an exponential backoff and makes the retry count configurable. The public constructor keeps working for existing callers.".into(),
@@ -426,7 +658,64 @@ impl Transport {
     }
 }
 
-async fn build_fixture_diff(
+fn validate_tree_status(
+    file: &SmartReviewFile,
+    status: &TreeDiffStatus,
+    base_sha: &str,
+    reviewed_sha: &str,
+) -> Result<()> {
+    let matches = matches!(
+        (file.status, status),
+        (SmartReviewFileStatus::Added, TreeDiffStatus::Added)
+            | (
+                SmartReviewFileStatus::Modified,
+                TreeDiffStatus::Modified { .. }
+            )
+            | (
+                SmartReviewFileStatus::Deleted,
+                TreeDiffStatus::Deleted { .. }
+            )
+    );
+    if matches {
+        Ok(())
+    } else {
+        bail!(
+            "Smart Review file {} is {} in the PR but changed between {base_sha} and {reviewed_sha} as {status:?}",
+            file.path,
+            status_name(file.status),
+        )
+    }
+}
+
+fn status_name(status: SmartReviewFileStatus) -> &'static str {
+    match status {
+        SmartReviewFileStatus::Added => "added",
+        SmartReviewFileStatus::Modified => "modified",
+        SmartReviewFileStatus::Deleted => "deleted",
+    }
+}
+
+async fn load_revision_text(
+    repository: &Entity<Repository>,
+    path: &RepoPath,
+    revision: Oid,
+    cx: &mut AsyncApp,
+) -> Result<String> {
+    let (content, _blame) = repository
+        .update(cx, |repository, cx| {
+            repository.blame_buffer_at_revision(path.clone(), revision, cx)
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "failed to load `{}` at revision {revision}",
+                path.as_unix_str()
+            )
+        })?;
+    Ok(content)
+}
+
+async fn build_diff(
     base_buffer: &Entity<Buffer>,
     head_buffer: &Entity<Buffer>,
     cx: &mut AsyncApp,
@@ -596,7 +885,7 @@ impl Render for SmartReview {
                                     .color(Color::Muted),
                             )
                             .child(
-                                Label::new("fixture content · refs not resolved")
+                                Label::new(self.provenance_label())
                                     .size(LabelSize::Small)
                                     .color(Color::Muted),
                             ),
@@ -655,6 +944,10 @@ fn status_color(status: SmartReviewFileStatus) -> Color {
     }
 }
 
+fn short_sha(sha: &str) -> &str {
+    sha.get(..git::SHORT_SHA_LENGTH).unwrap_or(sha)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -668,7 +961,7 @@ mod tests {
     use serde_json::json;
     use settings::{DiffViewStyle, SettingsStore};
     use std::cell::RefCell;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use util::path;
     use workspace::{AppState, MultiWorkspace};
@@ -716,6 +1009,180 @@ mod tests {
             .expect("Smart Review fixture should open");
 
         (review, window)
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn git(root: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .env("GIT_CONFIG_GLOBAL", "")
+            .env("GIT_CONFIG_SYSTEM", "")
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@zed.dev")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@zed.dev")
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .expect("git output")
+            .trim()
+            .to_owned()
+    }
+
+    fn write_worktree_file(root: &Path, path: &str, contents: &str) {
+        let path = root.join(path);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent directory");
+        }
+        std::fs::write(path, contents).expect("write worktree file");
+    }
+
+    fn changed_file(path: &str, status: stack_review::FileStatus) -> stack_review::FileChange {
+        stack_review::FileChange {
+            path: stack_review::RelPath::parse(path).expect("valid test path"),
+            status,
+            overview: format!("Overview for {path}."),
+        }
+    }
+
+    fn pull_request(
+        id: &str,
+        number: u64,
+        base_sha: &str,
+        reviewed_sha: &str,
+        files: Vec<stack_review::FileChange>,
+    ) -> stack_review::PullRequest {
+        stack_review::PullRequest {
+            id: id.into(),
+            number,
+            title: format!("PR {number}"),
+            base_ref: "main".into(),
+            base_sha: base_sha.into(),
+            head_ref: format!("pr-{number}"),
+            reviewed_sha: reviewed_sha.into(),
+            overview: format!("Overview for PR {number}."),
+            dir_overviews: Default::default(),
+            files,
+        }
+    }
+
+    fn review_model(pull_requests: Vec<stack_review::PullRequest>) -> stack_review::SmartReview {
+        let stack = stack_review::Stack {
+            number: 42,
+            remote: "github.com/zed-industries/zed".into(),
+            base_ref: "main".into(),
+            head_ref: "stack".into(),
+        };
+        let review =
+            stack_review::StackReview::new(stack, pull_requests).expect("valid stack review");
+        let tour = stack_review::StackTour::new(
+            42,
+            vec![stack_review::TourStep {
+                id: "overview".into(),
+                group: "Review".into(),
+                label: "Overview".into(),
+                title: "Overview".into(),
+                minutes: 1,
+                pr: None,
+                prose: vec!["Review the stack.".into()],
+                look_for: Vec::new(),
+                files: Vec::new(),
+                questions: Vec::new(),
+            }],
+        )
+        .expect("valid stack tour");
+        stack_review::SmartReview::new(review, tour).expect("valid smart review")
+    }
+
+    async fn real_workspace(
+        cx: &mut TestAppContext,
+        root: &Path,
+    ) -> (Entity<Workspace>, AnyWindowHandle) {
+        let real_fs: Arc<dyn fs::Fs> = fs::RealFs::new(None, cx.executor());
+        cx.update(|cx| <dyn fs::Fs>::set_global(real_fs.clone(), cx));
+        let project = Project::test(real_fs, [root], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let window = cx.windows()[0];
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        (workspace, window)
+    }
+
+    async fn open_review_in(
+        cx: &mut VisualTestContext,
+        workspace: &Entity<Workspace>,
+        review: stack_review::SmartReview,
+        pull_request_id: &str,
+    ) -> Result<Entity<SmartReview>> {
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                SmartReview::open_review(
+                    review,
+                    pull_request_id,
+                    workspace.weak_handle(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+    }
+
+    fn review_file_texts(
+        review: &Entity<SmartReview>,
+        cx: &mut VisualTestContext,
+    ) -> Vec<(String, String, String)> {
+        review.read_with(cx, |review, cx| {
+            let rhs_editor = review.editor.read(cx).rhs_editor();
+            let multibuffer = rhs_editor.read(cx).buffer().read(cx);
+            let snapshot = multibuffer.snapshot(cx);
+            let mut files = multibuffer
+                .all_buffers()
+                .into_iter()
+                .map(|buffer| {
+                    let buffer_id = buffer.read(cx).remote_id();
+                    let path = snapshot
+                        .path_for_buffer(buffer_id)
+                        .expect("buffer has a path")
+                        .path
+                        .as_unix_str()
+                        .to_owned();
+                    let diff = multibuffer.diff_for(buffer_id).expect("buffer has a diff");
+                    (
+                        path,
+                        diff.read(cx).base_text_string(cx).unwrap_or_default(),
+                        buffer.read(cx).snapshot().text(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            files.sort_by(|left, right| left.0.cmp(&right.0));
+            files
+        })
+    }
+
+    fn review_file_sort_prefix(
+        review: &Entity<SmartReview>,
+        cx: &mut VisualTestContext,
+    ) -> Option<u64> {
+        review.read_with(cx, |review, cx| {
+            let rhs_editor = review.editor.read(cx).rhs_editor();
+            let multibuffer = rhs_editor.read(cx).buffer().read(cx);
+            let snapshot = multibuffer.snapshot(cx);
+            let buffer = multibuffer.all_buffers().into_iter().next()?;
+            snapshot
+                .path_for_buffer(buffer.read(cx).remote_id())
+                .and_then(|path| path.sort_prefix)
+        })
     }
 
     #[gpui::test]
@@ -1033,6 +1500,361 @@ mod tests {
                     workspace.active_item_as::<SmartReview>(cx)
                 })
                 .is_none()
+        );
+    }
+
+    #[gpui::test]
+    async fn test_git_review_loads_exact_commit_content_for_added_modified_and_deleted_files(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx, DiffViewStyle::Unified);
+        cx.executor().allow_parking();
+
+        let tree = util::test::TempTree::new(json!({
+            "project": {
+                ".git": {},
+                "deleted.txt": "deleted\n",
+                "modified.txt": "base\n",
+            }
+        }));
+        let root = tree.path().join("project");
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-m", "base"]);
+        let base_sha = git(&root, &["rev-parse", "HEAD"]);
+
+        write_worktree_file(&root, "modified.txt", "reviewed\n");
+        write_worktree_file(&root, "added.txt", "added\n");
+        git(&root, &["rm", "deleted.txt"]);
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-m", "reviewed"]);
+        let reviewed_sha = git(&root, &["rev-parse", "HEAD"]);
+
+        let review = review_model(vec![pull_request(
+            "p1",
+            101,
+            &base_sha,
+            &reviewed_sha,
+            vec![
+                changed_file("added.txt", stack_review::FileStatus::Added),
+                changed_file("deleted.txt", stack_review::FileStatus::Deleted),
+                changed_file("modified.txt", stack_review::FileStatus::Modified),
+            ],
+        )]);
+
+        let (workspace, window) = real_workspace(cx, &root).await;
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let smart_review = open_review_in(&mut cx, &workspace, review, "p1")
+            .await
+            .expect("open Git-backed Smart Review");
+        cx.run_until_parked();
+
+        assert_eq!(
+            review_file_texts(&smart_review, &mut cx),
+            vec![
+                ("added.txt".into(), String::new(), "added\n".into()),
+                ("deleted.txt".into(), "deleted\n".into(), String::new()),
+                ("modified.txt".into(), "base\n".into(), "reviewed\n".into()),
+            ]
+        );
+        assert!(smart_review.read_with(&mut cx, |review, cx| {
+            review.editor.read(cx).rhs_editor().read(cx).read_only(cx)
+        }));
+    }
+
+    #[gpui::test]
+    async fn test_git_review_ignores_dirty_worktree(cx: &mut TestAppContext) {
+        init_test(cx, DiffViewStyle::Unified);
+        cx.executor().allow_parking();
+
+        let tree = util::test::TempTree::new(json!({
+            "project": {
+                ".git": {},
+                "modified.txt": "base\n",
+            }
+        }));
+        let root = tree.path().join("project");
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-m", "base"]);
+        let base_sha = git(&root, &["rev-parse", "HEAD"]);
+
+        write_worktree_file(&root, "modified.txt", "reviewed\n");
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-m", "reviewed"]);
+        let reviewed_sha = git(&root, &["rev-parse", "HEAD"]);
+
+        write_worktree_file(&root, "modified.txt", "dirty worktree\n");
+        write_worktree_file(&root, "untracked.txt", "not part of the review\n");
+
+        let review = review_model(vec![pull_request(
+            "p1",
+            101,
+            &base_sha,
+            &reviewed_sha,
+            vec![changed_file(
+                "modified.txt",
+                stack_review::FileStatus::Modified,
+            )],
+        )]);
+
+        let (workspace, window) = real_workspace(cx, &root).await;
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let smart_review = open_review_in(&mut cx, &workspace, review, "p1")
+            .await
+            .expect("open Git-backed Smart Review");
+        cx.run_until_parked();
+
+        assert_eq!(
+            review_file_texts(&smart_review, &mut cx),
+            vec![("modified.txt".into(), "base\n".into(), "reviewed\n".into())]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_git_review_uses_reviewed_sha_below_metadata_commit(cx: &mut TestAppContext) {
+        init_test(cx, DiffViewStyle::Unified);
+        cx.executor().allow_parking();
+
+        let tree = util::test::TempTree::new(json!({
+            "project": {
+                ".git": {},
+                "modified.txt": "base\n",
+            }
+        }));
+        let root = tree.path().join("project");
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-m", "base"]);
+        let base_sha = git(&root, &["rev-parse", "HEAD"]);
+
+        write_worktree_file(&root, "modified.txt", "reviewed\n");
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-m", "reviewed"]);
+        let reviewed_sha = git(&root, &["rev-parse", "HEAD"]);
+
+        write_worktree_file(&root, "modified.txt", "metadata commit\n");
+        write_worktree_file(&root, "stack.review.json", "{}\n");
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-m", "metadata"]);
+        let metadata_sha = git(&root, &["rev-parse", "HEAD"]);
+        assert_ne!(metadata_sha, reviewed_sha);
+
+        let review = review_model(vec![pull_request(
+            "p1",
+            101,
+            &base_sha,
+            &reviewed_sha,
+            vec![changed_file(
+                "modified.txt",
+                stack_review::FileStatus::Modified,
+            )],
+        )]);
+
+        let (workspace, window) = real_workspace(cx, &root).await;
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let smart_review = open_review_in(&mut cx, &workspace, review, "p1")
+            .await
+            .expect("open Git-backed Smart Review");
+        cx.run_until_parked();
+
+        assert_eq!(
+            review_file_texts(&smart_review, &mut cx),
+            vec![("modified.txt".into(), "base\n".into(), "reviewed\n".into())]
+        );
+        let label = smart_review.read_with(&mut cx, |review, _| review.provenance_label());
+        assert!(label.contains(short_sha(&base_sha)));
+        assert!(label.contains(short_sha(&reviewed_sha)));
+        assert!(!label.contains(short_sha(&metadata_sha)));
+    }
+
+    #[gpui::test]
+    async fn test_git_review_rejects_unknown_or_empty_pr_id(cx: &mut TestAppContext) {
+        init_test(cx, DiffViewStyle::Unified);
+        cx.executor().allow_parking();
+
+        let tree = util::test::TempTree::new(json!({
+            "project": {
+                ".git": {},
+                "modified.txt": "base\n",
+            }
+        }));
+        let root = tree.path().join("project");
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-m", "base"]);
+        let base_sha = git(&root, &["rev-parse", "HEAD"]);
+
+        write_worktree_file(&root, "modified.txt", "reviewed\n");
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-m", "reviewed"]);
+        let reviewed_sha = git(&root, &["rev-parse", "HEAD"]);
+
+        let review = review_model(vec![pull_request(
+            "p1",
+            101,
+            &base_sha,
+            &reviewed_sha,
+            vec![changed_file(
+                "modified.txt",
+                stack_review::FileStatus::Modified,
+            )],
+        )]);
+
+        let (workspace, window) = real_workspace(cx, &root).await;
+        let mut cx = VisualTestContext::from_window(window, cx);
+
+        for pull_request_id in ["missing", ""] {
+            let result = open_review_in(&mut cx, &workspace, review.clone(), pull_request_id).await;
+            assert!(
+                result.is_err(),
+                "PR id {pull_request_id:?} should be rejected"
+            );
+            assert!(
+                workspace
+                    .read_with(&mut cx, |workspace, cx| {
+                        workspace.active_item_as::<SmartReview>(cx)
+                    })
+                    .is_none()
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_git_review_rejects_incomplete_or_mismatched_file_content(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx, DiffViewStyle::Unified);
+        cx.executor().allow_parking();
+
+        let tree = util::test::TempTree::new(json!({
+            "project": {
+                ".git": {},
+                "modified.txt": "base\n",
+            }
+        }));
+        let root = tree.path().join("project");
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-m", "base"]);
+        let base_sha = git(&root, &["rev-parse", "HEAD"]);
+
+        write_worktree_file(&root, "modified.txt", "reviewed\n");
+        write_worktree_file(&root, "added.txt", "added\n");
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-m", "reviewed"]);
+        let reviewed_sha = git(&root, &["rev-parse", "HEAD"]);
+
+        let incomplete = review_model(vec![pull_request(
+            "p1",
+            101,
+            &base_sha,
+            &reviewed_sha,
+            vec![changed_file(
+                "modified.txt",
+                stack_review::FileStatus::Modified,
+            )],
+        )]);
+        let mismatched = review_model(vec![pull_request(
+            "p1",
+            101,
+            &base_sha,
+            &reviewed_sha,
+            vec![changed_file(
+                "added.txt",
+                stack_review::FileStatus::Modified,
+            )],
+        )]);
+
+        let (workspace, window) = real_workspace(cx, &root).await;
+        let mut cx = VisualTestContext::from_window(window, cx);
+
+        for (review, description) in [
+            (incomplete, "unlisted changed path"),
+            (mismatched, "mismatched file status"),
+        ] {
+            let result = open_review_in(&mut cx, &workspace, review, "p1").await;
+            assert!(result.is_err(), "{description} should be rejected");
+            assert!(
+                workspace
+                    .read_with(&mut cx, |workspace, cx| {
+                        workspace.active_item_as::<SmartReview>(cx)
+                    })
+                    .is_none()
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_git_review_keeps_same_path_identity_across_prs(cx: &mut TestAppContext) {
+        init_test(cx, DiffViewStyle::Unified);
+        cx.executor().allow_parking();
+
+        let tree = util::test::TempTree::new(json!({
+            "project": {
+                ".git": {},
+                "shared.txt": "base\n",
+            }
+        }));
+        let root = tree.path().join("project");
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-m", "base"]);
+        let base_sha = git(&root, &["rev-parse", "HEAD"]);
+
+        write_worktree_file(&root, "shared.txt", "one\n");
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-m", "one"]);
+        let one_sha = git(&root, &["rev-parse", "HEAD"]);
+
+        write_worktree_file(&root, "shared.txt", "two\n");
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-m", "two"]);
+        let two_sha = git(&root, &["rev-parse", "HEAD"]);
+
+        let review = review_model(vec![
+            pull_request(
+                "p1",
+                101,
+                &base_sha,
+                &one_sha,
+                vec![changed_file(
+                    "shared.txt",
+                    stack_review::FileStatus::Modified,
+                )],
+            ),
+            pull_request(
+                "p2",
+                202,
+                &one_sha,
+                &two_sha,
+                vec![changed_file(
+                    "shared.txt",
+                    stack_review::FileStatus::Modified,
+                )],
+            ),
+        ]);
+
+        let (workspace, window) = real_workspace(cx, &root).await;
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let first = open_review_in(&mut cx, &workspace, review.clone(), "p1")
+            .await
+            .expect("open first PR");
+        cx.run_until_parked();
+        let second = open_review_in(&mut cx, &workspace, review, "p2")
+            .await
+            .expect("open second PR");
+        cx.run_until_parked();
+
+        assert_eq!(
+            review_file_texts(&first, &mut cx),
+            vec![("shared.txt".into(), "base\n".into(), "one\n".into())]
+        );
+        assert_eq!(
+            review_file_texts(&second, &mut cx),
+            vec![("shared.txt".into(), "one\n".into(), "two\n".into())]
+        );
+        assert_eq!(review_file_sort_prefix(&first, &mut cx), Some(101));
+        assert_eq!(review_file_sort_prefix(&second, &mut cx), Some(202));
+        assert_eq!(
+            workspace.read_with(&mut cx, |workspace, cx| {
+                workspace.items_of_type::<SmartReview>(cx).count()
+            }),
+            2
         );
     }
 

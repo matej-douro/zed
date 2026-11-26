@@ -56,6 +56,7 @@ serde.workspace = true
 serde_json.workspace = true
 settings.workspace = true
 smallvec.workspace = true
+stack_review = { path = "../stack_review" }
 strum.workspace = true
 sysinfo.workspace = true
 task.workspace = true
