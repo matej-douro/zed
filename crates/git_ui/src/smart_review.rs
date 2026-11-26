@@ -5,7 +5,6 @@ use editor::{
     Editor, EditorEvent, EditorSettings, HiddenDiffHunkRenderer, MultiBuffer, SplittableEditor,
     multibuffer_context_lines,
 };
-use git_ui_core::file_diff_view::build_buffer_diff;
 use gpui::{
     App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, FocusHandle, Focusable,
     IntoElement, Render, SharedString, Subscription, Task, WeakEntity, Window, actions, div,
@@ -33,7 +32,9 @@ actions!(smart_review, [DeploySmartReviewFixture]);
 pub struct SmartReviewPayload {
     pub stack_number: u64,
     pub remote: String,
+    /// Ref intended for the future git loader. This slice does not resolve it.
     pub base: String,
+    /// Ref intended for the future git loader. This slice does not resolve it.
     pub head: String,
     pub pull_request: SmartReviewPullRequest,
 }
@@ -42,7 +43,6 @@ pub struct SmartReviewPayload {
 pub struct SmartReviewPullRequest {
     pub number: u64,
     pub title: String,
-    pub head: String,
     pub overview: String,
     pub files: Vec<SmartReviewFile>,
 }
@@ -61,8 +61,9 @@ pub enum SmartReviewFileStatus {
     Deleted,
 }
 
-/// Revision contents for the paths named by a [`SmartReviewPayload`]. The payload
-/// carries prose and identity only; a loader supplies the base and head text.
+/// Fixture-provided base and head text for the paths named by a
+/// [`SmartReviewPayload`]. This slice does not resolve the payload refs; a later
+/// git loader will supply the same shape from commits.
 #[derive(Clone, Debug, Default)]
 pub struct SmartReviewContent {
     pub files: Vec<SmartReviewFileContent>,
@@ -76,6 +77,7 @@ pub struct SmartReviewFileContent {
 }
 
 struct LoadedFile {
+    file: SmartReviewFile,
     path_key: PathKey,
     head_buffer: Entity<Buffer>,
     diff: Entity<BufferDiff>,
@@ -84,10 +86,24 @@ struct LoadedFile {
     deletions: u32,
 }
 
+struct SmartReviewFileView {
+    path: String,
+    status: SmartReviewFileStatus,
+    overview: String,
+    additions: u32,
+    deletions: u32,
+}
+
+/// Read-only review for a single PR, backed by fixture-provided revision text.
+/// Excerpts are keyed by repo path, so a future multi-PR payload must namespace
+/// paths per PR before sharing one diff view.
 pub struct SmartReview {
-    payload: SmartReviewPayload,
+    stack_number: u64,
+    pull_request_number: u64,
+    pull_request_title: String,
+    pull_request_overview: String,
+    files: Vec<SmartReviewFileView>,
     editor: Entity<SplittableEditor>,
-    stats: Vec<(u32, u32)>,
     _editor_event_subscription: Subscription,
 }
 
@@ -100,10 +116,16 @@ impl SmartReview {
 
     fn deploy_fixture(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
         let (payload, content) = Self::fixture();
-        let task = Self::open(payload, content, workspace.weak_handle(), window, cx);
-        task.detach_and_notify_err(workspace.weak_handle(), window, cx);
+        Self::open(payload, content, workspace.weak_handle(), window, cx).detach_and_notify_err(
+            workspace.weak_handle(),
+            window,
+            cx,
+        );
     }
 
+    /// Opens a single-PR review. This slice takes fixture-provided revision text;
+    /// excerpts are keyed by repo path only, so a future multi-PR payload must
+    /// namespace paths per PR before sharing one diff view.
     pub fn open(
         payload: SmartReviewPayload,
         content: SmartReviewContent,
@@ -114,32 +136,28 @@ impl SmartReview {
         window.spawn(cx, async move |cx| {
             let project = workspace.update(cx, |workspace, _| workspace.project().clone())?;
             let context_lines = cx.update(|cx| multibuffer_context_lines(cx));
-            let loaded = Self::load(&payload, &content, &project, cx).await?;
+            let loaded = Self::load_fixture_content(&payload, &content, &project, cx).await?;
+            let files = loaded.iter().map(file_view).collect::<Vec<_>>();
 
-            workspace.update_in(cx, |workspace, window, cx| {
-                let workspace_entity = cx.entity();
-                let review = cx.new(|cx| {
-                    Self::new(
-                        payload,
-                        loaded,
-                        project,
-                        workspace_entity,
-                        context_lines,
-                        window,
-                        cx,
-                    )
-                });
+            let review =
+                workspace.update_in(cx, |workspace, window, cx| -> Result<Entity<Self>> {
+                    let workspace_entity = cx.entity();
+                    let review = cx
+                        .new(|cx| Self::new(payload, files, project, workspace_entity, window, cx));
+                    review.update(cx, |review, cx| review.add_files(loaded, context_lines, cx))?;
 
-                workspace.active_pane().update(cx, |pane, cx| {
-                    pane.add_item(Box::new(review.clone()), true, true, None, window, cx);
-                });
+                    workspace.active_pane().update(cx, |pane, cx| {
+                        pane.add_item(Box::new(review.clone()), true, true, None, window, cx);
+                    });
 
-                review
-            })
+                    Ok(review)
+                })??;
+
+            Ok(review)
         })
     }
 
-    async fn load(
+    async fn load_fixture_content(
         payload: &SmartReviewPayload,
         content: &SmartReviewContent,
         project: &Entity<Project>,
@@ -150,6 +168,9 @@ impl SmartReview {
         }
         if payload.remote.trim().is_empty() {
             bail!("Smart Review payload has no remote");
+        }
+        if payload.base.trim().is_empty() || payload.head.trim().is_empty() {
+            bail!("Smart Review payload has an empty base or head ref");
         }
         if payload.pull_request.overview.trim().is_empty() {
             bail!("Smart Review PR is missing an overview");
@@ -197,7 +218,7 @@ impl SmartReview {
                 buffer
             });
 
-            let diff = build_buffer_diff(&base_buffer, &head_buffer, cx).await?;
+            let diff = build_fixture_diff(&base_buffer, &head_buffer, cx).await?;
             let (additions, deletions) = diff.read_with(cx, |diff, _| diff.changed_row_counts());
 
             let head_snapshot = head_buffer.read_with(cx, |buffer, _| buffer.snapshot());
@@ -212,6 +233,7 @@ impl SmartReview {
             }
 
             loaded.push(LoadedFile {
+                file: file.clone(),
                 path_key,
                 head_buffer,
                 diff,
@@ -230,30 +252,14 @@ impl SmartReview {
 
     fn new(
         payload: SmartReviewPayload,
-        loaded: Vec<LoadedFile>,
+        files: Vec<SmartReviewFileView>,
         project: Entity<Project>,
         workspace: Entity<Workspace>,
-        context_lines: u32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let stats = loaded
-            .iter()
-            .map(|file| (file.additions, file.deletions))
-            .collect::<Vec<_>>();
-
         let multibuffer = cx.new(|cx| {
             let mut multibuffer = MultiBuffer::new(Capability::ReadOnly);
-            for file in &loaded {
-                multibuffer.set_excerpts_for_path(
-                    file.path_key.clone(),
-                    file.head_buffer.clone(),
-                    file.excerpt_ranges.clone(),
-                    context_lines,
-                    cx,
-                );
-                multibuffer.add_diff(file.diff.clone(), cx);
-            }
             multibuffer.set_all_diff_hunks_expanded(cx);
             multibuffer
         });
@@ -278,14 +284,57 @@ impl SmartReview {
             cx.emit(event.clone());
         });
 
+        let SmartReviewPayload {
+            stack_number,
+            pull_request,
+            ..
+        } = payload;
+        let SmartReviewPullRequest {
+            number,
+            title,
+            overview,
+            ..
+        } = pull_request;
+
         Self {
-            payload,
+            stack_number,
+            pull_request_number: number,
+            pull_request_title: title,
+            pull_request_overview: overview,
+            files,
             editor,
-            stats,
             _editor_event_subscription: editor_event_subscription,
         }
     }
 
+    fn add_files(
+        &mut self,
+        loaded: Vec<LoadedFile>,
+        context_lines: u32,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        for file in loaded {
+            let path = file.path_key.path.as_unix_str().to_string();
+            let inserted = self.editor.update(cx, |editor, cx| {
+                editor.update_excerpts_for_path(
+                    file.path_key,
+                    file.head_buffer,
+                    file.excerpt_ranges,
+                    context_lines,
+                    file.diff,
+                    cx,
+                )
+            });
+            if !inserted {
+                bail!("Smart Review could not show a diff for {path}");
+            }
+        }
+        Ok(())
+    }
+
+    /// In-memory fixture content for the single-PR slice. The payload refs are
+    /// not resolved; base and head text are supplied directly by
+    /// [`SmartReviewContent`].
     pub fn fixture() -> (SmartReviewPayload, SmartReviewContent) {
         let base_text = "\
 use std::time::Duration;
@@ -339,7 +388,6 @@ impl Transport {
             pull_request: SmartReviewPullRequest {
                 number: 4821,
                 title: "Add exponential backoff to transport retries".into(),
-                head: "feature/retry-backoff".into(),
                 overview: "This PR replaces the fixed retry delay with an exponential backoff and makes the retry count configurable. The public constructor keeps working for existing callers.".into(),
                 files: vec![SmartReviewFile {
                     path: "crates/replay/src/transport.rs".into(),
@@ -358,6 +406,37 @@ impl Transport {
         };
 
         (payload, content)
+    }
+}
+
+async fn build_fixture_diff(
+    base_buffer: &Entity<Buffer>,
+    head_buffer: &Entity<Buffer>,
+    cx: &mut AsyncApp,
+) -> Result<Entity<BufferDiff>> {
+    let base_text: Arc<str> = base_buffer
+        .read_with(cx, |buffer, _| buffer.snapshot().text())
+        .into();
+    let head_snapshot = head_buffer.read_with(cx, |buffer, _| buffer.snapshot());
+    let language = head_snapshot.language().cloned();
+    let language_registry = head_buffer.read_with(cx, |buffer, _| buffer.language_registry());
+
+    let diff = cx.new(|cx| BufferDiff::new(&head_snapshot.text, language, language_registry, cx));
+    diff.update(cx, |diff, cx| {
+        diff.set_base_text(Some(base_text), head_snapshot.text.clone(), cx)
+    })
+    .await;
+
+    Ok(diff)
+}
+
+fn file_view(loaded: &LoadedFile) -> SmartReviewFileView {
+    SmartReviewFileView {
+        path: loaded.file.path.clone(),
+        status: loaded.file.status,
+        overview: loaded.file.overview.clone(),
+        additions: loaded.additions,
+        deletions: loaded.deletions,
     }
 }
 
@@ -385,14 +464,14 @@ impl Item for SmartReview {
     }
 
     fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
-        format!("PR #{}", self.payload.pull_request.number).into()
+        format!("PR #{}", self.pull_request_number).into()
     }
 
     fn tab_tooltip_text(&self, _cx: &App) -> Option<SharedString> {
         Some(
             format!(
                 "{} · PR #{}",
-                self.payload.pull_request.title, self.payload.pull_request.number
+                self.pull_request_title, self.pull_request_number
             )
             .into(),
         )
@@ -472,10 +551,6 @@ impl Item for SmartReview {
 
 impl Render for SmartReview {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let pull_request = &self.payload.pull_request;
-        let base = &self.payload.base;
-        let head = &self.payload.head;
-
         v_flex()
             .size_full()
             .bg(cx.theme().colors().editor_background)
@@ -491,23 +566,26 @@ impl Render for SmartReview {
                         h_flex()
                             .gap_2()
                             .child(
-                                Label::new(format!("PR #{}", pull_request.number))
-                                    .weight(gpui::FontWeight::SEMIBOLD),
+                                Label::new(format!(
+                                    "Stack #{} · PR #{}",
+                                    self.stack_number, self.pull_request_number
+                                ))
+                                .weight(gpui::FontWeight::SEMIBOLD),
                             )
                             .child(
-                                Label::new(pull_request.title.clone())
+                                Label::new(self.pull_request_title.clone())
                                     .flex_1()
                                     .truncate()
                                     .color(Color::Muted),
                             )
                             .child(
-                                Label::new(format!("{base}..{head}"))
+                                Label::new("fixture content · refs not resolved")
                                     .size(LabelSize::Small)
-                                    .color(Color::Placeholder),
+                                    .color(Color::Muted),
                             ),
                     )
                     .child(
-                        Label::new(pull_request.overview.clone())
+                        Label::new(self.pull_request_overview.clone())
                             .size(LabelSize::Small)
                             .color(Color::Muted)
                             .render_code_spans(),
@@ -521,36 +599,32 @@ impl Render for SmartReview {
                     .gap_2()
                     .border_b_1()
                     .border_color(cx.theme().colors().border_variant)
-                    .children(self.payload.pull_request.files.iter().enumerate().map(
-                        |(index, file)| {
-                            let (additions, deletions) =
-                                self.stats.get(index).copied().unwrap_or((0, 0));
-                            v_flex()
-                                .gap_1()
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .child(
-                                            Label::new(file.path.clone())
-                                                .flex_1()
-                                                .truncate()
-                                                .size(LabelSize::Small)
-                                                .color(status_color(file.status)),
-                                        )
-                                        .child(DiffStat::new(
-                                            ("smart-review-file-stat", index),
-                                            additions as usize,
-                                            deletions as usize,
-                                        )),
-                                )
-                                .child(
-                                    Label::new(file.overview.clone())
-                                        .size(LabelSize::Small)
-                                        .color(Color::Muted)
-                                        .render_code_spans(),
-                                )
-                        },
-                    )),
+                    .children(self.files.iter().enumerate().map(|(index, file)| {
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Label::new(file.path.clone())
+                                            .flex_1()
+                                            .truncate()
+                                            .size(LabelSize::Small)
+                                            .color(status_color(file.status)),
+                                    )
+                                    .child(DiffStat::new(
+                                        ("smart-review-file-stat", index),
+                                        file.additions as usize,
+                                        file.deletions as usize,
+                                    )),
+                            )
+                            .child(
+                                Label::new(file.overview.clone())
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted)
+                                    .render_code_spans(),
+                            )
+                    })),
             )
             .child(div().flex_1().min_h_0().child(self.editor.clone()))
     }
@@ -574,13 +648,13 @@ mod tests {
     use util::path;
     use workspace::MultiWorkspace;
 
-    fn init_test(cx: &mut TestAppContext) {
+    fn init_test(cx: &mut TestAppContext, diff_view_style: DiffViewStyle) {
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
             cx.update_global::<SettingsStore, _>(|store, cx| {
                 store.update_user_settings(cx, |settings| {
-                    settings.editor.diff_view_style = Some(DiffViewStyle::Unified);
+                    settings.editor.diff_view_style = Some(diff_view_style);
                 });
             });
             theme_settings::init(theme::LoadThemes::JustBase, cx);
@@ -597,40 +671,41 @@ mod tests {
         Project::test(fs, [path!("/test").as_ref()], cx).await
     }
 
-    #[gpui::test]
-    async fn test_open_fixture_builds_read_only_historical_diff(cx: &mut TestAppContext) {
-        init_test(cx);
+    async fn open_fixture(
+        cx: &mut TestAppContext,
+        payload: SmartReviewPayload,
+        content: SmartReviewContent,
+    ) -> Entity<SmartReview> {
         let project = test_project(cx).await;
         let (multi_workspace, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
         let workspace =
             multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
 
-        let (payload, content) = SmartReview::fixture();
-        let expected_base = content.files[0].base_text.clone();
-        let expected_head = content.files[0].head_text.clone();
-
-        let review = workspace
+        workspace
             .update_in(cx, |workspace, window, cx| {
                 SmartReview::open(payload, content, workspace.downgrade(), window, cx)
             })
             .await
-            .expect("fixture should open");
+            .expect("Smart Review fixture should open")
+    }
+
+    #[gpui::test]
+    async fn test_open_fixture_builds_read_only_diff(cx: &mut TestAppContext) {
+        init_test(cx, DiffViewStyle::Unified);
+        let (payload, content) = SmartReview::fixture();
+        let expected_base = content.files[0].base_text.clone();
+        let expected_head = content.files[0].head_text.clone();
+        let review = open_fixture(cx, payload, content).await;
         cx.run_until_parked();
 
-        assert_eq!(
-            workspace.read_with(cx, |workspace, cx| {
-                workspace.active_item_as::<SmartReview>(cx)
-            }),
-            Some(review.clone())
-        );
         assert_eq!(
             review.read_with(cx, |review, cx| review.tab_content_text(0, cx)),
             SharedString::from("PR #4821")
         );
 
-        let (base_text, head_text, additions, deletions, read_only) =
-            review.read_with(cx, |review, cx| {
+        let (base_text, head_text, additions, deletions, read_only, operations_are_none) = review
+            .read_with(cx, |review, cx| {
                 let rhs_editor = review.editor.read(cx).rhs_editor();
                 let read_only = rhs_editor.read(cx).read_only(cx);
                 let multibuffer = rhs_editor.read(cx).buffer();
@@ -644,23 +719,255 @@ mod tests {
                 let base_text = diff.read(cx).base_text_string(cx).unwrap();
                 let head_text = head_buffer.read(cx).snapshot().text();
                 let (additions, deletions) = diff.read(cx).changed_row_counts();
-                (base_text, head_text, additions, deletions, read_only)
+                (
+                    base_text,
+                    head_text,
+                    additions,
+                    deletions,
+                    read_only,
+                    diff.read(cx).operations().is_none(),
+                )
             });
 
         assert!(read_only);
+        assert!(operations_are_none);
         assert_eq!(base_text, expected_base);
         assert_eq!(head_text, expected_head);
-        assert!(additions > 0);
-        assert!(deletions > 0);
+        assert_eq!((additions, deletions), (12, 3));
         assert_eq!(
-            review.read_with(cx, |review, _| review.stats.first().copied()),
-            Some((additions, deletions))
+            review.read_with(cx, |review, _| {
+                review
+                    .files
+                    .first()
+                    .map(|file| (file.additions, file.deletions))
+            }),
+            Some((12, 3))
         );
     }
 
     #[gpui::test]
+    async fn test_read_only_review_rejects_mutations(cx: &mut TestAppContext) {
+        init_test(cx, DiffViewStyle::Unified);
+        let (payload, content) = SmartReview::fixture();
+        let expected_base = content.files[0].base_text.clone();
+        let expected_head = content.files[0].head_text.clone();
+        let review = open_fixture(cx, payload, content).await;
+        cx.run_until_parked();
+
+        let rhs_editor =
+            review.read_with(cx, |review, cx| review.editor.read(cx).rhs_editor().clone());
+        let hunks = rhs_editor.read_with(cx, |editor, cx| {
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            editor
+                .diff_hunks_in_ranges(&[editor::Anchor::Min..editor::Anchor::Max], &snapshot)
+                .collect::<Vec<_>>()
+        });
+        assert!(!hunks.is_empty());
+
+        rhs_editor.update_in(cx, |editor, window, cx| {
+            editor.insert("MUTATION", window, cx);
+            editor.git_restore(&git::Restore, window, cx);
+            editor.apply_stage_or_unstage(true, hunks, window, cx);
+        });
+        cx.run_until_parked();
+
+        let (base_text, head_text, stats, operations_are_none) =
+            review.read_with(cx, |review, cx| {
+                let rhs_editor = review.editor.read(cx).rhs_editor();
+                let multibuffer = rhs_editor.read(cx).buffer().read(cx);
+                let head_buffer = multibuffer.all_buffers().into_iter().next().unwrap();
+                let diff = multibuffer
+                    .diff_for(head_buffer.read(cx).remote_id())
+                    .unwrap();
+                (
+                    diff.read(cx).base_text_string(cx).unwrap(),
+                    head_buffer.read(cx).snapshot().text(),
+                    diff.read(cx).changed_row_counts(),
+                    diff.read(cx).operations().is_none(),
+                )
+            });
+
+        assert_eq!(base_text, expected_base);
+        assert_eq!(head_text, expected_head);
+        assert_eq!(stats, (12, 3));
+        assert!(operations_are_none);
+    }
+
+    #[gpui::test]
+    async fn test_deleted_file_keeps_visible_diff(cx: &mut TestAppContext) {
+        init_test(cx, DiffViewStyle::Unified);
+        let (mut payload, mut content) = SmartReview::fixture();
+        payload.pull_request.files = vec![SmartReviewFile {
+            path: "crates/replay/src/transport.rs".into(),
+            status: SmartReviewFileStatus::Deleted,
+            overview: "The transport helper is removed.".into(),
+        }];
+        content.files = vec![SmartReviewFileContent {
+            path: "crates/replay/src/transport.rs".into(),
+            base_text: "pub fn removed() {}\n".into(),
+            head_text: String::new(),
+        }];
+
+        let review = open_fixture(cx, payload, content).await;
+        cx.run_until_parked();
+
+        let (base_text, stats, excerpt_count, display_rows, all_expanded, operations_are_none) =
+            review.read_with(cx, |review, cx| {
+                let rhs_editor = review.editor.read(cx).rhs_editor();
+                let multibuffer = rhs_editor.read(cx).buffer().read(cx);
+                let buffers = multibuffer.all_buffers();
+                assert_eq!(buffers.len(), 1);
+                let head_buffer = buffers.into_iter().next().unwrap();
+                let head_buffer_id = head_buffer.read(cx).remote_id();
+                let diff = multibuffer.diff_for(head_buffer_id).unwrap();
+                (
+                    diff.read(cx).base_text_string(cx).unwrap(),
+                    diff.read(cx).changed_row_counts(),
+                    multibuffer
+                        .snapshot(cx)
+                        .excerpts_for_buffer(head_buffer_id)
+                        .count(),
+                    rhs_editor.read(cx).display_snapshot(cx).max_point().row().0,
+                    multibuffer.snapshot(cx).all_diff_hunks_expanded(),
+                    diff.read(cx).operations().is_none(),
+                )
+            });
+
+        assert_eq!(base_text, "pub fn removed() {}\n");
+        assert_eq!(stats, (0, 1));
+        assert!(excerpt_count > 0, "deleted file must have an excerpt");
+        assert!(display_rows > 0, "deleted hunk must be visible");
+        assert!(all_expanded);
+        assert!(operations_are_none);
+    }
+
+    #[gpui::test]
+    async fn test_split_view_uses_fixture_base_and_head_text(cx: &mut TestAppContext) {
+        init_test(cx, DiffViewStyle::Split);
+        let (payload, content) = SmartReview::fixture();
+        let expected_base = content.files[0].base_text.clone();
+        let expected_head = content.files[0].head_text.clone();
+        let review = open_fixture(cx, payload, content).await;
+        cx.run_until_parked();
+
+        let (is_split, lhs_read_only, rhs_read_only, lhs_text, rhs_text) =
+            review.read_with(cx, |review, cx| {
+                let splittable = review.editor.read(cx);
+                let is_split = splittable.is_split();
+                let lhs_editor = splittable.lhs_editor().unwrap();
+                let rhs_editor = splittable.rhs_editor();
+                let lhs_text = lhs_editor
+                    .read(cx)
+                    .buffer()
+                    .read(cx)
+                    .all_buffers()
+                    .into_iter()
+                    .next()
+                    .unwrap()
+                    .read(cx)
+                    .snapshot()
+                    .text();
+                let rhs_text = rhs_editor
+                    .read(cx)
+                    .buffer()
+                    .read(cx)
+                    .all_buffers()
+                    .into_iter()
+                    .next()
+                    .unwrap()
+                    .read(cx)
+                    .snapshot()
+                    .text();
+                (
+                    is_split,
+                    lhs_editor.read(cx).read_only(cx),
+                    rhs_editor.read(cx).read_only(cx),
+                    lhs_text,
+                    rhs_text,
+                )
+            });
+
+        assert!(is_split);
+        assert!(lhs_read_only);
+        assert!(rhs_read_only);
+        assert_eq!(lhs_text, expected_base);
+        assert_eq!(rhs_text, expected_head);
+    }
+
+    #[gpui::test]
+    async fn test_multiple_files_share_one_diff_view(cx: &mut TestAppContext) {
+        init_test(cx, DiffViewStyle::Unified);
+        let (mut payload, mut content) = SmartReview::fixture();
+        let expected_head = content.files[0].head_text.clone();
+        payload.pull_request.files.push(SmartReviewFile {
+            path: "crates/replay/src/config.rs".into(),
+            status: SmartReviewFileStatus::Added,
+            overview: "Adds the default retry budget for the replay crate.".into(),
+        });
+        content.files.push(SmartReviewFileContent {
+            path: "crates/replay/src/config.rs".into(),
+            base_text: String::new(),
+            head_text: "pub const DEFAULT_RETRIES: u32 = 3;\n".into(),
+        });
+
+        let review = open_fixture(cx, payload, content).await;
+        cx.run_until_parked();
+
+        review.read_with(cx, |review, cx| {
+            let rhs_editor = review.editor.read(cx).rhs_editor();
+            let multibuffer = rhs_editor.read(cx).buffer().read(cx);
+            let snapshot = multibuffer.snapshot(cx);
+            let mut files = multibuffer
+                .all_buffers()
+                .into_iter()
+                .map(|buffer| {
+                    let buffer_id = buffer.read(cx).remote_id();
+                    let path = snapshot
+                        .path_for_buffer(buffer_id)
+                        .unwrap()
+                        .path
+                        .as_unix_str()
+                        .to_string();
+                    let diff = multibuffer.diff_for(buffer_id).unwrap();
+                    (
+                        path,
+                        buffer.read(cx).snapshot().text(),
+                        snapshot.excerpts_for_buffer(buffer_id).count(),
+                        diff.read(cx).changed_row_counts(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            files.sort_by(|left, right| left.0.cmp(&right.0));
+
+            assert_eq!(files.len(), 2);
+            assert_eq!(files[0].0, "crates/replay/src/config.rs");
+            assert_eq!(files[0].1, "pub const DEFAULT_RETRIES: u32 = 3;\n");
+            assert!(files[0].2 > 0);
+            assert_eq!(files[0].3, (1, 0));
+            assert_eq!(files[1].0, "crates/replay/src/transport.rs");
+            assert_eq!(files[1].1, expected_head);
+            assert!(files[1].2 > 0);
+            assert_eq!(files[1].3, (12, 3));
+
+            assert_eq!(
+                review
+                    .files
+                    .iter()
+                    .map(|file| (file.path.as_str(), file.additions, file.deletions))
+                    .collect::<Vec<_>>(),
+                vec![
+                    ("crates/replay/src/transport.rs", 12, 3),
+                    ("crates/replay/src/config.rs", 1, 0),
+                ]
+            );
+            assert!(snapshot.all_diff_hunks_expanded());
+            assert!(rhs_editor.read(cx).display_snapshot(cx).max_point().row().0 > 0);
+        });
+    }
+
+    #[gpui::test]
     async fn test_open_rejects_payload_without_content(cx: &mut TestAppContext) {
-        init_test(cx);
+        init_test(cx, DiffViewStyle::Unified);
         let project = test_project(cx).await;
         let (multi_workspace, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
@@ -688,41 +995,5 @@ mod tests {
                 })
                 .is_none()
         );
-    }
-
-    #[gpui::test]
-    async fn test_multiple_files_share_one_diff_view(cx: &mut TestAppContext) {
-        init_test(cx);
-        let project = test_project(cx).await;
-        let (multi_workspace, cx) =
-            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
-        let workspace =
-            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
-
-        let (mut payload, mut content) = SmartReview::fixture();
-        payload.pull_request.files.push(SmartReviewFile {
-            path: "crates/replay/src/config.rs".into(),
-            status: SmartReviewFileStatus::Added,
-            overview: "Adds the default retry budget for the replay crate.".into(),
-        });
-        content.files.push(SmartReviewFileContent {
-            path: "crates/replay/src/config.rs".into(),
-            base_text: String::new(),
-            head_text: "pub const DEFAULT_RETRIES: u32 = 3;\n".into(),
-        });
-
-        let review = workspace
-            .update_in(cx, |workspace, window, cx| {
-                SmartReview::open(payload, content, workspace.downgrade(), window, cx)
-            })
-            .await
-            .expect("two-file fixture should open");
-
-        review.read_with(cx, |review, cx| {
-            let rhs_editor = review.editor.read(cx).rhs_editor();
-            let multibuffer = rhs_editor.read(cx).buffer().read(cx);
-            assert_eq!(multibuffer.all_buffers().len(), 2);
-            assert_eq!(review.stats.len(), 2);
-        });
     }
 }
