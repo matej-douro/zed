@@ -315,7 +315,12 @@ impl SmartReview {
     ) -> Result<()> {
         for file in loaded {
             let path = file.path_key.path.as_unix_str().to_string();
-            let inserted = self.editor.update(cx, |editor, cx| {
+            let buffer_id = file.head_buffer.read(cx).remote_id();
+
+            // `update_excerpts_for_path` reports whether a new excerpt was added,
+            // not whether the path is displayed. This is a one-shot insert, so
+            // check for the excerpt afterwards instead of treating the bool as success.
+            self.editor.update(cx, |editor, cx| {
                 editor.update_excerpts_for_path(
                     file.path_key,
                     file.head_buffer,
@@ -323,9 +328,21 @@ impl SmartReview {
                     context_lines,
                     file.diff,
                     cx,
-                )
+                );
             });
-            if !inserted {
+
+            let displayed = self
+                .editor
+                .read(cx)
+                .rhs_editor()
+                .read(cx)
+                .buffer()
+                .read(cx)
+                .snapshot(cx)
+                .excerpts_for_buffer(buffer_id)
+                .next()
+                .is_some();
+            if !displayed {
                 bail!("Smart Review could not show a diff for {path}");
             }
         }
@@ -811,8 +828,8 @@ mod tests {
         let review = open_fixture(cx, payload, content).await;
         cx.run_until_parked();
 
-        let (base_text, stats, excerpt_count, display_rows, all_expanded, operations_are_none) =
-            review.read_with(cx, |review, cx| {
+        let (base_text, stats, excerpt_count, all_expanded, operations_are_none) = review
+            .read_with(cx, |review, cx| {
                 let rhs_editor = review.editor.read(cx).rhs_editor();
                 let multibuffer = rhs_editor.read(cx).buffer().read(cx);
                 let buffers = multibuffer.all_buffers();
@@ -827,10 +844,14 @@ mod tests {
                         .snapshot(cx)
                         .excerpts_for_buffer(head_buffer_id)
                         .count(),
-                    rhs_editor.read(cx).display_snapshot(cx).max_point().row().0,
                     multibuffer.snapshot(cx).all_diff_hunks_expanded(),
                     diff.read(cx).operations().is_none(),
                 )
+            });
+        let display_rows = review
+            .read_with(cx, |review, cx| review.editor.read(cx).rhs_editor().clone())
+            .update(cx, |editor, cx| {
+                editor.display_snapshot(cx).max_point().row().0
             });
 
         assert_eq!(base_text, "pub fn removed() {}\n");
@@ -913,8 +934,13 @@ mod tests {
         let review = open_fixture(cx, payload, content).await;
         cx.run_until_parked();
 
+        let rhs_editor =
+            review.read_with(cx, |review, cx| review.editor.read(cx).rhs_editor().clone());
+        let display_rows = rhs_editor.update(cx, |editor, cx| {
+            editor.display_snapshot(cx).max_point().row().0
+        });
+
         review.read_with(cx, |review, cx| {
-            let rhs_editor = review.editor.read(cx).rhs_editor();
             let multibuffer = rhs_editor.read(cx).buffer().read(cx);
             let snapshot = multibuffer.snapshot(cx);
             let mut files = multibuffer
@@ -961,7 +987,7 @@ mod tests {
                 ]
             );
             assert!(snapshot.all_diff_hunks_expanded());
-            assert!(rhs_editor.read(cx).display_snapshot(cx).max_point().row().0 > 0);
+            assert!(display_rows > 0);
         });
     }
 
