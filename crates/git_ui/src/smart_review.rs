@@ -135,7 +135,7 @@ impl SmartReview {
     ) -> Task<Result<Entity<Self>>> {
         window.spawn(cx, async move |cx| {
             let project = workspace.update(cx, |workspace, _| workspace.project().clone())?;
-            let context_lines = cx.update(|cx| multibuffer_context_lines(cx));
+            let context_lines = cx.update(|_window, cx| multibuffer_context_lines(cx))?;
             let loaded = Self::load_fixture_content(&payload, &content, &project, cx).await?;
             let files = loaded.iter().map(file_view).collect::<Vec<_>>();
 
@@ -658,7 +658,7 @@ fn status_color(status: SmartReviewFileStatus) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{BorrowAppContext, TestAppContext};
+    use gpui::{AnyWindowHandle, BorrowAppContext, TestAppContext, VisualTestContext};
     use project::FakeFs;
     use serde_json::json;
     use settings::{DiffViewStyle, SettingsStore};
@@ -692,19 +692,22 @@ mod tests {
         cx: &mut TestAppContext,
         payload: SmartReviewPayload,
         content: SmartReviewContent,
-    ) -> Entity<SmartReview> {
+    ) -> (Entity<SmartReview>, AnyWindowHandle) {
         let project = test_project(cx).await;
         let (multi_workspace, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let window = cx.windows()[0];
         let workspace =
             multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
 
-        workspace
+        let review = workspace
             .update_in(cx, |workspace, window, cx| {
-                SmartReview::open(payload, content, workspace.downgrade(), window, cx)
+                SmartReview::open(payload, content, workspace.weak_handle(), window, cx)
             })
             .await
-            .expect("Smart Review fixture should open")
+            .expect("Smart Review fixture should open");
+
+        (review, window)
     }
 
     #[gpui::test]
@@ -713,7 +716,7 @@ mod tests {
         let (payload, content) = SmartReview::fixture();
         let expected_base = content.files[0].base_text.clone();
         let expected_head = content.files[0].head_text.clone();
-        let review = open_fixture(cx, payload, content).await;
+        let review = open_fixture(cx, payload, content).await.0;
         cx.run_until_parked();
 
         assert_eq!(
@@ -768,12 +771,14 @@ mod tests {
         let (payload, content) = SmartReview::fixture();
         let expected_base = content.files[0].base_text.clone();
         let expected_head = content.files[0].head_text.clone();
-        let review = open_fixture(cx, payload, content).await;
+        let (review, window) = open_fixture(cx, payload, content).await;
+        let mut cx = VisualTestContext::from_window(window, cx);
         cx.run_until_parked();
 
-        let rhs_editor =
-            review.read_with(cx, |review, cx| review.editor.read(cx).rhs_editor().clone());
-        let hunks = rhs_editor.read_with(cx, |editor, cx| {
+        let rhs_editor = review.read_with(&mut cx, |review, cx| {
+            review.editor.read(cx).rhs_editor().clone()
+        });
+        let hunks = rhs_editor.read_with(&mut cx, |editor, cx| {
             let snapshot = editor.buffer().read(cx).snapshot(cx);
             editor
                 .diff_hunks_in_ranges(&[editor::Anchor::Min..editor::Anchor::Max], &snapshot)
@@ -781,7 +786,7 @@ mod tests {
         });
         assert!(!hunks.is_empty());
 
-        rhs_editor.update_in(cx, |editor, window, cx| {
+        rhs_editor.update_in(&mut cx, |editor, window, cx| {
             editor.insert("MUTATION", window, cx);
             editor.git_restore(&git::Restore, window, cx);
             editor.apply_stage_or_unstage(true, hunks, window, cx);
@@ -789,7 +794,7 @@ mod tests {
         cx.run_until_parked();
 
         let (base_text, head_text, stats, operations_are_none) =
-            review.read_with(cx, |review, cx| {
+            review.read_with(&mut cx, |review, cx| {
                 let rhs_editor = review.editor.read(cx).rhs_editor();
                 let multibuffer = rhs_editor.read(cx).buffer().read(cx);
                 let head_buffer = multibuffer.all_buffers().into_iter().next().unwrap();
@@ -825,7 +830,7 @@ mod tests {
             head_text: String::new(),
         }];
 
-        let review = open_fixture(cx, payload, content).await;
+        let review = open_fixture(cx, payload, content).await.0;
         cx.run_until_parked();
 
         let (base_text, stats, excerpt_count, all_expanded, operations_are_none) = review
@@ -868,7 +873,7 @@ mod tests {
         let (payload, content) = SmartReview::fixture();
         let expected_base = content.files[0].base_text.clone();
         let expected_head = content.files[0].head_text.clone();
-        let review = open_fixture(cx, payload, content).await;
+        let review = open_fixture(cx, payload, content).await.0;
         cx.run_until_parked();
 
         let (is_split, lhs_read_only, rhs_read_only, lhs_text, rhs_text) =
@@ -931,7 +936,7 @@ mod tests {
             head_text: "pub const DEFAULT_RETRIES: u32 = 3;\n".into(),
         });
 
-        let review = open_fixture(cx, payload, content).await;
+        let review = open_fixture(cx, payload, content).await.0;
         cx.run_until_parked();
 
         let rhs_editor =
@@ -1006,7 +1011,7 @@ mod tests {
                 SmartReview::open(
                     payload,
                     SmartReviewContent::default(),
-                    workspace.downgrade(),
+                    workspace.weak_handle(),
                     window,
                     cx,
                 )
