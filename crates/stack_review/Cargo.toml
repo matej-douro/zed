@@ -13,5 +13,6 @@ path = "src/stack_review.rs"
 doctest = false
 
 [dependencies]
+path.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

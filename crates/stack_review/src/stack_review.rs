@@ -36,6 +36,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 
+use path::rel_path::RelPathBuf;
 use serde::de::Error as DeError;
 use serde::{Deserialize, Serialize};
 
@@ -48,9 +49,29 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// contain `.` or `..` segments, empty segments, a leading `/`, a backslash,
 /// or control characters. [`RelPath::parse`] and the [`Deserialize`]
 /// implementation enforce these rules.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(transparent)]
-pub struct RelPath(String);
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RelPath(RelPathBuf);
+
+impl Serialize for RelPath {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl PartialOrd for RelPath {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for RelPath {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
 
 impl<'de> Deserialize<'de> for RelPath {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -66,33 +87,41 @@ impl RelPath {
     /// Validates and wraps a repository-relative path.
     pub fn parse(path: impl Into<String>) -> Result<Self, PathError> {
         let path = path.into();
-        validate_relative_path(&path)?;
+        let path = parse_relative_path(&path)?;
         Ok(Self(path))
     }
 
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.0.as_unix_str()
     }
 
     /// The final path component, which is never empty for a valid path.
     pub fn file_name(&self) -> &str {
-        self.0.rsplit('/').next().unwrap_or(&self.0)
+        self.0.file_name().unwrap_or(self.as_str())
     }
 
     /// The parent directory, or `None` for a path at the repository root.
     pub fn parent(&self) -> Option<&str> {
-        self.0.rfind('/').map(|index| &self.0[..index])
+        self.0
+            .parent()
+            .filter(|parent| !parent.is_empty())
+            .map(|parent| parent.as_unix_str())
     }
 
     /// Every ancestor directory, shortest first.
     ///
     /// `a/b/c.rs` yields `a` and `a/b`.
     pub fn ancestors(&self) -> impl Iterator<Item = &str> {
-        self.0.match_indices('/').map(|(index, _)| &self.0[..index])
+        self.0
+            .ancestors()
+            .rev()
+            .skip(1)
+            .take(self.0.len().saturating_sub(1))
+            .map(|ancestor| ancestor.as_unix_str())
     }
 
     pub fn components(&self) -> impl DoubleEndedIterator<Item = &str> {
-        self.0.split('/')
+        self.0.components()
     }
 }
 
@@ -104,7 +133,7 @@ impl Borrow<str> for RelPath {
 
 impl fmt::Display for RelPath {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(self.as_str())
     }
 }
 
@@ -139,6 +168,14 @@ impl fmt::Display for PathError {
 }
 
 impl Error for PathError {}
+
+fn parse_relative_path(path: &str) -> Result<RelPathBuf, PathError> {
+    validate_relative_path(path)?;
+    // Strict validation rejects every input `RelPathBuf` would normalize, so
+    // this conversion preserves the validated string byte-for-byte. The error
+    // is unreachable; it is mapped rather than panicking.
+    RelPathBuf::try_from(path).map_err(|_| PathError::Empty)
+}
 
 fn validate_relative_path(path: &str) -> Result<(), PathError> {
     if path.is_empty() {
@@ -1572,6 +1609,43 @@ mod tests {
     }
 
     #[test]
+    fn strict_paths_reject_what_zed_normalizes() -> TestResult {
+        let cases = [
+            ("a/./b.rs", "a/b.rs", PathError::CurrentDirectory),
+            ("a/../b.rs", "b.rs", PathError::ParentDirectory),
+            ("dir//file.rs", "dir/file.rs", PathError::EmptySegment),
+            ("dir/", "dir", PathError::TrailingSlash),
+            ("./local.rs", "local.rs", PathError::CurrentDirectory),
+        ];
+
+        for (input, normalized, expected) in cases {
+            let zed_path = path::rel_path::RelPathBuf::try_from(input)?;
+            assert_eq!(zed_path.as_rel_path().as_unix_str(), normalized);
+            assert_eq!(RelPath::parse(input), Err(expected));
+            assert_eq!(RelPath::parse(normalized)?.as_str(), normalized);
+        }
+
+        for accepted in [
+            "a",
+            ".gitignore",
+            "a b/c",
+            "a-b/c",
+            "a.b/c",
+            "a/b.c",
+            "docs/Guide.md",
+            "README.md",
+            "über/x",
+        ] {
+            assert_eq!(
+                RelPath::parse(accepted)?.as_str(),
+                accepted,
+                "accepted path changed identity"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn payload_parsing_rejects_unsafe_paths() -> TestResult {
         let json = mutate_review(MULTI_REVIEW, |value| {
             *pointer_mut(value, "/prs/0/files/0/path")? = Value::String("../escape.rs".to_owned());
@@ -2002,6 +2076,72 @@ mod tests {
             Err(error) => panic!("unexpected path error: {error}"),
             Ok(_) => panic!("expected a parent-directory error"),
         }
+        Ok(())
+    }
+
+    #[test]
+    fn relative_path_ancestors_and_parent_are_shortest_first() -> TestResult {
+        let path = RelPath::parse("a/b/c/d.rs")?;
+        assert_eq!(path.file_name(), "d.rs");
+        assert_eq!(path.parent(), Some("a/b/c"));
+        assert_eq!(
+            path.ancestors().collect::<Vec<_>>(),
+            vec!["a", "a/b", "a/b/c"]
+        );
+        assert_eq!(
+            path.components().collect::<Vec<_>>(),
+            vec!["a", "b", "c", "d.rs"]
+        );
+
+        let path = RelPath::parse("a/b")?;
+        assert_eq!(path.parent(), Some("a"));
+        assert_eq!(path.ancestors().collect::<Vec<_>>(), vec!["a"]);
+
+        let path = RelPath::parse("a")?;
+        assert_eq!(path.file_name(), "a");
+        assert_eq!(path.parent(), None);
+        assert_eq!(path.ancestors().collect::<Vec<_>>(), Vec::<&str>::new());
+
+        let path = RelPath::parse("über/x")?;
+        assert_eq!(path.parent(), Some("über"));
+        assert_eq!(path.ancestors().collect::<Vec<_>>(), vec!["über"]);
+        Ok(())
+    }
+
+    #[test]
+    fn relative_path_serde_round_trips_as_a_string() -> TestResult {
+        let path = RelPath::parse("crates/replay/src/transport.rs")?;
+        let serialized = serde_json::to_value(&path)?;
+        assert_eq!(serialized, json!("crates/replay/src/transport.rs"));
+        assert_eq!(serde_json::from_value::<RelPath>(serialized)?, path);
+
+        let path = RelPath::parse("README.md")?;
+        assert_eq!(serde_json::to_string(&path)?, "\"README.md\"");
+        assert_eq!(serde_json::from_str::<RelPath>("\"README.md\"")?, path);
+        Ok(())
+    }
+
+    #[test]
+    fn relative_path_ordering_stays_lexicographic() -> TestResult {
+        let ordered = ["a.b", "a/b", "a/b/c", "a/bc", "ab/c"]
+            .into_iter()
+            .map(RelPath::parse)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut sorted = ordered.clone();
+        sorted.sort();
+        assert_eq!(sorted, ordered);
+
+        let mut overviews = BTreeMap::new();
+        for path in ["a.b", "a/b", "a"] {
+            overviews.insert(RelPath::parse(path)?, path);
+        }
+        assert_eq!(
+            overviews.keys().map(RelPath::as_str).collect::<Vec<_>>(),
+            vec!["a", "a.b", "a/b"]
+        );
+        assert_eq!(overviews.get("a"), Some(&"a"));
+        assert_eq!(overviews.get("a.b"), Some(&"a.b"));
+        assert_eq!(overviews.get("a/b"), Some(&"a/b"));
         Ok(())
     }
 }
