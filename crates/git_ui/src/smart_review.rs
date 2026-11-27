@@ -30,7 +30,7 @@ use std::{
     path::Path,
     sync::Arc,
 };
-use ui::{DiffStat, TintColor, prelude::*};
+use ui::{DiffStat, prelude::*};
 use util::{ResultExt as _, paths::PathStyle, rel_path::RelPath};
 use workspace::{
     Item, ItemHandle as _, ItemNavHistory, ToolbarItemLocation, Workspace, item::ItemEvent,
@@ -2365,26 +2365,18 @@ impl SmartReview {
             .border_color(cx.theme().colors().border)
             .rounded_sm()
             .overflow_hidden()
-            .child(
-                Button::new("smart-review-tree-mode", "Tree")
-                    .size(ButtonSize::Compact)
-                    .toggle_state(self.mode == SmartReviewMode::Tree)
-                    .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.switch_mode(SmartReviewMode::Tree, window, cx)
-                            .log_err();
-                    })),
-            )
-            .child(
-                Button::new("smart-review-tour-mode", "Tour")
-                    .size(ButtonSize::Compact)
-                    .toggle_state(self.mode == SmartReviewMode::Tour)
-                    .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.switch_mode(SmartReviewMode::Tour, window, cx)
-                            .log_err();
-                    })),
-            );
+            .child(self.render_mode_tab(
+                "smart-review-tree-mode",
+                "Tree",
+                SmartReviewMode::Tree,
+                cx,
+            ))
+            .child(self.render_mode_tab(
+                "smart-review-tour-mode",
+                "Tour",
+                SmartReviewMode::Tour,
+                cx,
+            ));
 
         v_flex()
             .flex_none()
@@ -2430,6 +2422,36 @@ impl SmartReview {
             .into_any_element()
     }
 
+    fn render_mode_tab(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        mode: SmartReviewMode,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selected = self.mode == mode;
+        h_flex()
+            .id(id)
+            .px_3()
+            .py_1()
+            .cursor_pointer()
+            .when(selected, |this| {
+                this.bg(cx.theme().colors().element_selected)
+            })
+            .when(!selected, |this| {
+                this.hover(|this| this.bg(cx.theme().colors().element_hover))
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.switch_mode(mode, window, cx).log_err();
+            }))
+            .child(Label::new(label).size(LabelSize::Small).color(if selected {
+                Color::Default
+            } else {
+                Color::Muted
+            }))
+            .into_any_element()
+    }
+
     fn render_tree_body(&self, cx: &mut Context<Self>) -> AnyElement {
         let pull_requests = self
             .pull_requests
@@ -2461,10 +2483,12 @@ impl SmartReview {
         h_flex()
             .flex_1()
             .min_h_0()
+            .items_stretch()
             .child(self.render_tour_rail(tour, cx))
             .child(
                 v_flex()
                     .flex_1()
+                    .h_full()
                     .min_h_0()
                     .child(self.render_tour_main(tour, cx))
                     .child(self.render_tour_nav(tour, cx)),
@@ -2695,6 +2719,7 @@ impl SmartReview {
 
         div()
             .id("smart-review-tour-scroll")
+            .debug_selector(|| "smart-review-tour-scroll".to_string())
             .track_scroll(&self.tour_scroll_handle)
             .flex_1()
             .min_h_0()
@@ -2836,6 +2861,8 @@ impl SmartReview {
         };
 
         v_flex()
+            .id("smart-review-tour-nav")
+            .debug_selector(|| "smart-review-tour-nav".to_string())
             .flex_none()
             .w_full()
             .items_center()
@@ -5449,6 +5476,69 @@ mod tests {
         switch_mode_in(&smart_review, &mut cx, SmartReviewMode::Tour).expect("switch to tour");
         assert!(smart_review.read_with(&mut cx, |review, _| review.is_expanded(&tour_id)));
         assert!(!smart_review.read_with(&mut cx, |review, _| review.is_expanded(&tree_id)));
+    }
+
+    #[gpui::test]
+    async fn test_long_tour_step_fills_body_and_pins_nav(cx: &mut TestAppContext) {
+        init_test(cx, DiffViewStyle::Unified);
+        cx.executor().allow_parking();
+
+        let (_tree, root, base_sha) = init_git_project(json!({ "a.txt": "a base\n" }));
+        write_worktree_file(&root, "a.txt", "a reviewed\n");
+        let reviewed_sha = commit_all(&root, "reviewed");
+        let paragraphs = (0..40)
+            .map(|index| format!("Paragraph {index} keeps the tour step taller than the viewport."))
+            .collect::<Vec<_>>();
+        let prose = paragraphs.iter().map(String::as_str).collect::<Vec<_>>();
+        let review = review_model_with_tour(
+            vec![pull_request(
+                "p1",
+                101,
+                &base_sha,
+                &reviewed_sha,
+                vec![changed_file("a.txt", stack_review::FileStatus::Modified)],
+            )],
+            vec![tour_step(
+                "s1",
+                "Overview",
+                "Long step",
+                "A long step keeps its navigation pinned",
+                1,
+                None,
+                &prose,
+                &[],
+                &[],
+                &[],
+            )],
+        );
+
+        let (repository, workspace, window) = real_workspace(cx, &root).await;
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let smart_review = open_stack_in(&mut cx, &repository, &workspace, review)
+            .await
+            .expect("open stack with long tour step");
+        cx.run_until_parked();
+        switch_mode_in(&smart_review, &mut cx, SmartReviewMode::Tour).expect("switch to tour");
+        cx.run_until_parked();
+
+        let scroll_bounds = cx
+            .debug_bounds("smart-review-tour-scroll")
+            .expect("tour scroll region renders");
+        let nav_bounds = cx
+            .debug_bounds("smart-review-tour-nav")
+            .expect("tour nav renders");
+        assert!(scroll_bounds.size.height > px(0.));
+        assert!(
+            nav_bounds.top() >= scroll_bounds.bottom() - px(1.),
+            "nav should sit below the scroll region: scroll={scroll_bounds:?}, nav={nav_bounds:?}"
+        );
+        assert!(nav_bounds.bottom() > scroll_bounds.bottom());
+        assert!(
+            smart_review.read_with(&mut cx, |review, _| {
+                review.tour_scroll_handle.max_offset().y
+            }) > px(0.),
+            "a long step should scroll inside the body"
+        );
     }
 
     #[gpui::test]
