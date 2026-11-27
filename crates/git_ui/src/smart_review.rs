@@ -25,7 +25,7 @@ use stack_review::{
 };
 use std::{
     any::{Any, TypeId},
-    collections::{HashMap as StdHashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap as StdHashMap, HashSet},
     ops::Range,
     path::Path,
     sync::Arc,
@@ -96,6 +96,8 @@ pub enum SmartReviewFileStatus {
 #[derive(Clone, Debug, Default)]
 pub struct SmartReviewContent {
     pub files: Vec<SmartReviewFileContent>,
+    /// Explicit prose for every directory implied by a fixture file path.
+    pub dir_overviews: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug)]
@@ -103,6 +105,43 @@ pub struct SmartReviewFileContent {
     pub path: String,
     pub base_text: String,
     pub head_text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum SmartReviewNodeId {
+    PullRequest(String),
+    Directory {
+        pull_request_id: String,
+        path: String,
+    },
+    File {
+        pull_request_id: String,
+        path: String,
+    },
+}
+
+impl SmartReviewNodeId {
+    fn pull_request(id: &str) -> Self {
+        Self::PullRequest(id.to_owned())
+    }
+
+    fn directory(id: &str, path: &str) -> Self {
+        Self::Directory {
+            pull_request_id: id.to_owned(),
+            path: path.to_owned(),
+        }
+    }
+
+    fn file(id: &str, path: &str) -> Self {
+        Self::File {
+            pull_request_id: id.to_owned(),
+            path: path.to_owned(),
+        }
+    }
+
+    fn element_id(&self) -> String {
+        format!("{self:?}")
+    }
 }
 
 struct LoadedFile {
@@ -207,16 +246,16 @@ impl SmartReviewTally {
     }
 }
 
-fn pull_request_node_id(id: &str) -> String {
-    format!("pr:{id}")
+fn pull_request_node_id(id: &str) -> SmartReviewNodeId {
+    SmartReviewNodeId::pull_request(id)
 }
 
-fn directory_node_id(id: &str, path: &str) -> String {
-    format!("dir:{id}:{path}")
+fn directory_node_id(id: &str, path: &str) -> SmartReviewNodeId {
+    SmartReviewNodeId::directory(id, path)
 }
 
-fn file_node_id(id: &str, path: &str) -> String {
-    format!("file:{id}:{path}")
+fn file_node_id(id: &str, path: &str) -> SmartReviewNodeId {
+    SmartReviewNodeId::file(id, path)
 }
 
 /// Read-only stacked review tree. Every PR, directory, and file card keeps the
@@ -231,12 +270,12 @@ pub struct SmartReview {
     remote: String,
     provenance: SmartReviewProvenance,
     pull_requests: Vec<SmartReviewPullRequestView>,
-    loaded_files: StdHashMap<String, LoadedFile>,
-    expanded_nodes: HashSet<String>,
-    file_editors: HashMap<String, SmartReviewFileEditor>,
+    loaded_files: StdHashMap<SmartReviewNodeId, LoadedFile>,
+    expanded_nodes: HashSet<SmartReviewNodeId>,
+    file_editors: HashMap<SmartReviewNodeId, SmartReviewFileEditor>,
     context_lines: u32,
     project: Entity<Project>,
-    workspace: Entity<Workspace>,
+    workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
 }
 
@@ -385,9 +424,9 @@ impl SmartReview {
             }
         }
 
+        let workspace_weak = workspace.clone();
         let review =
             workspace.update_in(cx, |workspace, window, cx| -> Result<Entity<Self>> {
-                let workspace_entity = cx.entity();
                 let review = cx.new(|cx| {
                     Self::new(
                         stack_number,
@@ -397,7 +436,7 @@ impl SmartReview {
                         loaded_files,
                         context_lines,
                         project,
-                        workspace_entity,
+                        workspace_weak,
                         expand_files,
                         cx,
                     )
@@ -418,10 +457,10 @@ impl SmartReview {
         remote: String,
         provenance: SmartReviewProvenance,
         pull_requests: Vec<SmartReviewPullRequestView>,
-        loaded_files: StdHashMap<String, LoadedFile>,
+        loaded_files: StdHashMap<SmartReviewNodeId, LoadedFile>,
         context_lines: u32,
         project: Entity<Project>,
-        workspace: Entity<Workspace>,
+        workspace: WeakEntity<Workspace>,
         expand_files: bool,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -693,7 +732,7 @@ impl SmartReview {
             bail!("Smart Review content for unknown path {path}");
         }
 
-        let pull_request = fixture_stack_pull_request(payload)?;
+        let pull_request = fixture_stack_pull_request(payload, content)?;
         let view = build_pull_request_view(&pull_request, &loaded)?;
         Ok(LoadedPullRequest {
             id: payload.pull_request.id.clone(),
@@ -822,7 +861,7 @@ impl SmartReview {
         })
     }
 
-    fn visible_expanded_file_ids(&self) -> Vec<String> {
+    fn visible_expanded_file_ids(&self) -> Vec<SmartReviewNodeId> {
         let mut ids = Vec::new();
         for pull_request in &self.pull_requests {
             if !self
@@ -840,7 +879,7 @@ impl SmartReview {
         &self,
         pull_request: &SmartReviewPullRequestView,
         entries: &[SmartReviewTreeEntry],
-        ids: &mut Vec<String>,
+        ids: &mut Vec<SmartReviewNodeId>,
     ) {
         for entry in entries {
             match entry {
@@ -875,9 +914,11 @@ impl SmartReview {
 
         for id in desired {
             if self.file_editors.contains_key(&id)
-                || created
-                    .iter()
-                    .any(|(created_id, _): &(String, SmartReviewFileEditor)| created_id == &id)
+                || created.iter().any(
+                    |(created_id, _): &(SmartReviewNodeId, SmartReviewFileEditor)| {
+                        created_id == &id
+                    },
+                )
             {
                 continue;
             }
@@ -887,7 +928,7 @@ impl SmartReview {
             let loaded = self
                 .loaded_files
                 .get(&id)
-                .with_context(|| format!("Smart Review has no loaded content for {id}"))?;
+                .with_context(|| format!("Smart Review has no loaded content for {id:?}"))?;
             created.push((id, self.create_file_editor(loaded, window, cx)?));
         }
 
@@ -915,12 +956,16 @@ impl SmartReview {
             multibuffer
         });
 
+        let workspace = self
+            .workspace
+            .upgrade()
+            .context("Smart Review workspace was dropped")?;
         let editor = cx.new(|cx| {
             let editor = SplittableEditor::new(
                 EditorSettings::get_global(cx).diff_view_style,
                 multibuffer,
                 self.project.clone(),
-                self.workspace.clone(),
+                workspace,
                 window,
                 cx,
             );
@@ -972,7 +1017,7 @@ impl SmartReview {
 
     fn set_node_open(
         &mut self,
-        id: String,
+        id: SmartReviewNodeId,
         open: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1000,7 +1045,7 @@ impl SmartReview {
 
     fn toggle_node(
         &mut self,
-        id: String,
+        id: SmartReviewNodeId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
@@ -1040,8 +1085,12 @@ impl SmartReview {
             .map(|editor| &editor.editor)
     }
 
-    fn is_expanded(&self, id: &str) -> bool {
+    fn is_expanded(&self, id: &SmartReviewNodeId) -> bool {
         self.expanded_nodes.contains(id)
+    }
+
+    fn file_editor_is_limited(&self, id: &SmartReviewNodeId) -> bool {
+        self.expanded_nodes.contains(id) && !self.file_editors.contains_key(id)
     }
 
     fn totals(&self) -> (usize, u32, u32) {
@@ -1091,7 +1140,7 @@ impl SmartReview {
 
         let toggle_id = id.clone();
         let row = h_flex()
-            .id(format!("smart-review-pr-row-{id}"))
+            .id(format!("smart-review-pr-row-{}", id.element_id()))
             .gap_2()
             .px_2()
             .py_1()
@@ -1118,7 +1167,7 @@ impl SmartReview {
                     .color(Color::Muted),
             )
             .child(DiffStat::new(
-                format!("smart-review-pr-stat-{id}"),
+                format!("smart-review-pr-stat-{}", id.element_id()),
                 pull_request.additions as usize,
                 pull_request.deletions as usize,
             ));
@@ -1129,7 +1178,7 @@ impl SmartReview {
             .render_code_spans();
 
         let mut card = v_flex()
-            .id(format!("smart-review-pr-card-{id}"))
+            .id(format!("smart-review-pr-card-{}", id.element_id()))
             .border_1()
             .border_color(cx.theme().colors().border)
             .rounded_md()
@@ -1184,7 +1233,7 @@ impl SmartReview {
 
         let toggle_id = id.clone();
         let row = h_flex()
-            .id(format!("smart-review-dir-row-{id}"))
+            .id(format!("smart-review-dir-row-{}", id.element_id()))
             .gap_2()
             .px_2()
             .py_1()
@@ -1212,7 +1261,7 @@ impl SmartReview {
             )
             .child(Label::new(name).flex_1().truncate())
             .child(DiffStat::new(
-                format!("smart-review-dir-stat-{id}"),
+                format!("smart-review-dir-stat-{}", id.element_id()),
                 directory.additions as usize,
                 directory.deletions as usize,
             ));
@@ -1223,7 +1272,7 @@ impl SmartReview {
             .render_code_spans();
 
         let mut card = v_flex()
-            .id(format!("smart-review-dir-card-{id}"))
+            .id(format!("smart-review-dir-card-{}", id.element_id()))
             .border_1()
             .border_color(cx.theme().colors().border)
             .rounded_md()
@@ -1261,7 +1310,7 @@ impl SmartReview {
 
         let toggle_id = id.clone();
         let row = h_flex()
-            .id(format!("smart-review-file-row-{id}"))
+            .id(format!("smart-review-file-row-{}", id.element_id()))
             .gap_2()
             .px_2()
             .py_1()
@@ -1291,7 +1340,7 @@ impl SmartReview {
                     .color(status_color(file.status)),
             )
             .child(DiffStat::new(
-                format!("smart-review-file-stat-{id}"),
+                format!("smart-review-file-stat-{}", id.element_id()),
                 file.additions as usize,
                 file.deletions as usize,
             ));
@@ -1302,7 +1351,7 @@ impl SmartReview {
             .render_code_spans();
 
         let mut card = v_flex()
-            .id(format!("smart-review-file-card-{id}"))
+            .id(format!("smart-review-file-card-{}", id.element_id()))
             .border_1()
             .border_color(cx.theme().colors().border)
             .rounded_md()
@@ -1320,7 +1369,7 @@ impl SmartReview {
                         .border_color(cx.theme().colors().border_variant)
                         .child(editor.editor.clone()),
                 );
-            } else {
+            } else if self.file_editor_is_limited(&id) {
                 card = card.child(
                     div().px_2().pb_2().child(
                         Label::new("Editor limit reached. Fold another file to show this diff.")
@@ -1336,13 +1385,13 @@ impl SmartReview {
 
     fn render_tally_footer(
         &self,
-        id: String,
+        id: SmartReviewNodeId,
         tally: SmartReviewTally,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let toggle_id = id.clone();
         h_flex()
-            .id(format!("smart-review-footer-{id}"))
+            .id(format!("smart-review-footer-{}", id.element_id()))
             .justify_center()
             .py_1()
             .cursor_pointer()
@@ -1433,6 +1482,17 @@ impl Transport {
                 base_text: base_text.into(),
                 head_text: head_text.into(),
             }],
+            dir_overviews: [
+                ("crates", "The replay crate lives here."),
+                ("crates/replay", "Replay owns the transport retry policy."),
+                (
+                    "crates/replay/src",
+                    "Replay sources for transport behaviour.",
+                ),
+            ]
+            .into_iter()
+            .map(|(path, overview)| (path.to_owned(), overview.to_owned()))
+            .collect(),
         };
 
         (payload, content)
@@ -1444,7 +1504,7 @@ fn expand_directory_nodes(
     pull_request_id: &str,
     files: &[SmartReviewFileView],
     expand_files: bool,
-    expanded: &mut HashSet<String>,
+    expanded: &mut HashSet<SmartReviewNodeId>,
 ) {
     for entry in entries {
         match entry {
@@ -1560,7 +1620,10 @@ fn convert_entries(
     Ok((converted, additions, deletions, tally))
 }
 
-fn fixture_stack_pull_request(payload: &SmartReviewPayload) -> Result<StackPullRequest> {
+fn fixture_stack_pull_request(
+    payload: &SmartReviewPayload,
+    content: &SmartReviewContent,
+) -> Result<StackPullRequest> {
     let (base_ref, head_ref) = match &payload.provenance {
         SmartReviewProvenance::Fixture { base_ref, head_ref } => {
             (base_ref.clone(), head_ref.clone())
@@ -1584,15 +1647,27 @@ fn fixture_stack_pull_request(payload: &SmartReviewPayload) -> Result<StackPullR
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let mut dir_overviews = std::collections::BTreeMap::new();
-    for file in &files {
-        for directory in file.path.ancestors() {
-            dir_overviews
-                .entry(
-                    stack_review::RelPath::parse(directory)
-                        .expect("implied directory is a valid relative path"),
-                )
-                .or_insert_with(|| format!("Fixture overview for {directory}."));
+    let implied_directories = files
+        .iter()
+        .flat_map(|file| file.path.ancestors().map(str::to_owned))
+        .collect::<BTreeSet<_>>();
+    let mut dir_overviews = BTreeMap::new();
+    for (path, overview) in &content.dir_overviews {
+        if overview.trim().is_empty() {
+            bail!("fixture directory overview for {path} is empty");
+        }
+        if !implied_directories.contains(path.as_str()) {
+            bail!("fixture directory overview for {path} is not implied by any file path");
+        }
+        dir_overviews.insert(
+            stack_review::RelPath::parse(path.clone())
+                .with_context(|| format!("invalid fixture directory path {path}"))?,
+            overview.clone(),
+        );
+    }
+    for directory in &implied_directories {
+        if !dir_overviews.contains_key(directory.as_str()) {
+            bail!("fixture directory {directory} has no overview");
         }
     }
 
@@ -2223,11 +2298,11 @@ mod tests {
     fn set_node_open_in(
         review: &Entity<SmartReview>,
         cx: &mut VisualTestContext,
-        id: &str,
+        id: &SmartReviewNodeId,
         open: bool,
     ) -> Result<()> {
         review.update_in(cx, |review, window, cx| {
-            review.set_node_open(id.to_owned(), open, window, cx)
+            review.set_node_open(id.clone(), open, window, cx)
         })
     }
 
@@ -3881,6 +3956,129 @@ mod tests {
             }),
             0,
             "failed stack loading must not create a partial tab"
+        );
+    }
+
+    #[test]
+    fn test_node_identities_do_not_collide_when_pr_ids_and_paths_contain_colons() {
+        let first_file = file_node_id("a", "b:c");
+        let second_file = file_node_id("a:b", "c");
+        assert_ne!(first_file, second_file);
+
+        let first_directory = directory_node_id("a", "b:c");
+        let second_directory = directory_node_id("a:b", "c");
+        assert_ne!(first_directory, second_directory);
+
+        let first_pull_request = pull_request_node_id("a:b");
+        let second_pull_request = pull_request_node_id("a");
+        assert_ne!(first_pull_request, second_pull_request);
+    }
+
+    #[gpui::test]
+    async fn test_stack_editor_cap_limits_expanded_files_and_reuses_freed_slots(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx, DiffViewStyle::Unified);
+        let (mut payload, mut content) = SmartReview::fixture();
+        payload.pull_request.files = (1..=13)
+            .map(|index| SmartReviewFile {
+                path: format!("file-{index:02}.txt"),
+                status: SmartReviewFileStatus::Added,
+                overview: format!("Overview for file {index}."),
+            })
+            .collect();
+        content.files = (1..=13)
+            .map(|index| SmartReviewFileContent {
+                path: format!("file-{index:02}.txt"),
+                base_text: String::new(),
+                head_text: format!("file {index}\n"),
+            })
+            .collect();
+        content.dir_overviews = Default::default();
+
+        let (review, window) = open_fixture(cx, payload, content).await;
+        let mut cx = VisualTestContext::from_window(window, cx);
+        cx.run_until_parked();
+
+        let first_id = file_node_id("fixture-pr", "file-01.txt");
+        let last_id = file_node_id("fixture-pr", "file-13.txt");
+        review.read_with(&mut cx, |review, _| {
+            assert_eq!(MAX_EXPANDED_FILE_EDITORS, 12);
+            assert_eq!(review.file_editors.len(), MAX_EXPANDED_FILE_EDITORS);
+            assert!(review.is_expanded(&first_id));
+            assert!(review.is_expanded(&last_id));
+            assert!(!review.file_editor_is_limited(&first_id));
+            assert!(review.file_editor_is_limited(&last_id));
+        });
+        let first_weak = file_editor_weak(&review, &mut cx, "fixture-pr", "file-01.txt")
+            .expect("first file editor");
+
+        set_node_open_in(&review, &mut cx, &first_id, false).unwrap();
+        cx.run_until_parked();
+
+        review.read_with(&mut cx, |review, _| {
+            assert_eq!(review.file_editors.len(), MAX_EXPANDED_FILE_EDITORS);
+            assert!(!review.is_expanded(&first_id));
+            assert!(!review.file_editor_is_limited(&last_id));
+        });
+        assert!(
+            first_weak.upgrade().is_none(),
+            "the folded file editor must be destroyed"
+        );
+        assert!(
+            file_editor_for(&review, &mut cx, "fixture-pr", "file-01.txt").is_none(),
+            "the folded file must not keep an editor"
+        );
+        assert!(
+            file_editor_for(&review, &mut cx, "fixture-pr", "file-13.txt").is_some(),
+            "folding one file must free a slot for the limited file"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_window_close_releases_smart_review_and_workspace(cx: &mut TestAppContext) {
+        init_test(cx, DiffViewStyle::Unified);
+        let (payload, content) = SmartReview::fixture();
+        let (review, window) = open_fixture(cx, payload, content).await;
+
+        let weak_review = review.downgrade();
+        let weak_workspace = review.read_with(cx, |review, _| review.workspace.clone());
+        drop(review);
+        cx.update_window(window, |_, window, _| window.remove_window())
+            .expect("remove Smart Review window");
+        cx.run_until_parked();
+
+        weak_review.assert_released();
+        weak_workspace.assert_released();
+    }
+
+    #[gpui::test]
+    async fn test_fixture_missing_directory_overview_creates_no_tab(cx: &mut TestAppContext) {
+        init_test(cx, DiffViewStyle::Unified);
+        let (payload, mut content) = SmartReview::fixture();
+        content.dir_overviews.clear();
+
+        let project = test_project(cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+
+        let result = workspace
+            .update_in(cx, |workspace, window, cx| {
+                SmartReview::open(payload, content, workspace.weak_handle(), window, cx)
+            })
+            .await;
+
+        assert!(
+            result.is_err(),
+            "fixture directory prose must be explicit, not generated"
+        );
+        assert_eq!(
+            workspace.read_with(cx, |workspace, cx| {
+                workspace.items_of_type::<SmartReview>(cx).count()
+            }),
+            0
         );
     }
 
