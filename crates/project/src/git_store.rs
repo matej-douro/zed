@@ -41,8 +41,9 @@ use git::{
         Branch, BranchesScanResult, CommitData, CommitDetails, CommitFileStatus, CommitOptions,
         CreateWorktreeTarget, DiffStatType, DiffType, FetchOptions, FileHistoryChangedFileSets,
         GitCommitTemplate, GitRepository, InitialGraphCommitData, LogOrder, LogSource, PushOptions,
-        Remote, RemoteCommandOutput, RepoPath, ResetMode, RevisionDirectoryEntry, SearchCommitArgs,
-        UpstreamTrackingStatus, Worktree as GitWorktree, delete_branch_flag, is_binary_content,
+        Remote, RemoteCommandOutput, RepoPath, ResetMode, RevisionDirectoryEntry, RevisionEntry,
+        SearchCommitArgs, UpstreamTrackingStatus, Worktree as GitWorktree, delete_branch_flag,
+        is_binary_content,
     },
     stash::{GitStash, StashEntry},
     status::{
@@ -10647,8 +10648,9 @@ impl Repository {
     /// absent instead of when it is unreadable.
     ///
     /// Optional metadata such as `.zed/overviews/<PR_NUMBER>.tour.json` needs to
-    /// distinguish a missing file from a read failure, while still rejecting
-    /// binary content.
+    /// distinguish a missing file from a read failure. Present directories,
+    /// submodules, commits, and other non-blob entries are errors, and binary
+    /// content is rejected.
     pub fn load_optional_revision_text(
         &self,
         path: RepoPath,
@@ -10661,12 +10663,26 @@ impl Repository {
             let _permit = object_read_limiter.acquire_arc().await;
             match repository_state.await.map_err(|err| anyhow::anyhow!(err))? {
                 RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
-                    let mut contents = backend
-                        .load_revisions(vec![format!("{revision}:{}", path.as_unix_str())])
-                        .await?;
-                    match contents.pop().flatten() {
-                        Some(content) => decode_git_text(content).map(Some),
-                        None => Ok(None),
+                    let display_path = path.as_unix_str().to_owned();
+                    match backend.revision_entry(revision.clone(), path.clone()).await? {
+                        RevisionEntry::Missing => Ok(None),
+                        RevisionEntry::NonBlob { object_type } => bail!(
+                            "`{display_path}` is a {object_type}, not a text blob, at revision {revision}"
+                        ),
+                        RevisionEntry::Blob => {
+                            let mut contents = backend
+                                .load_revisions(vec![format!(
+                                    "{revision}:{}",
+                                    path.as_unix_str()
+                                )])
+                                .await?;
+                            let content = contents.pop().flatten().with_context(|| {
+                                format!(
+                                    "`{display_path}` is not a text blob at revision {revision}"
+                                )
+                            })?;
+                            decode_git_text(content).map(Some)
+                        }
                     }
                 }
                 RepositoryState::Remote(_) => {
@@ -12635,13 +12651,7 @@ mod tests {
                 std::mem::take(&mut state.load_revisions_calls)
             })
             .expect("read revision calls");
-        assert_eq!(
-            calls,
-            vec![
-                vec!["HEAD:a.txt".to_owned()],
-                vec!["HEAD:missing.txt".to_owned()],
-            ]
-        );
+        assert_eq!(calls, vec![vec!["HEAD:a.txt".to_owned()]]);
     }
 
     #[gpui::test]

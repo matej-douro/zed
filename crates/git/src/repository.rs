@@ -237,6 +237,13 @@ pub struct RevisionDirectoryEntry {
     pub is_directory: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RevisionEntry {
+    Missing,
+    Blob,
+    NonBlob { object_type: String },
+}
+
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct Branch {
     pub is_head: bool,
@@ -833,6 +840,15 @@ pub trait GitRepository: Send + Sync {
         _path: RepoPath,
     ) -> BoxFuture<'_, Result<Vec<RevisionDirectoryEntry>>> {
         async move { bail!("listing a revision directory is not supported") }.boxed()
+    }
+
+    /// Classifies one path at an exact revision without assuming it is a blob.
+    fn revision_entry(
+        &self,
+        _revision: String,
+        _path: RepoPath,
+    ) -> BoxFuture<'_, Result<RevisionEntry>> {
+        async move { bail!("reading a revision entry is not supported") }.boxed()
     }
 
     fn head_sha(&self) -> BoxFuture<'_, Option<String>> {
@@ -1905,7 +1921,7 @@ impl GitRepository for RealGitRepository {
             .spawn(async move {
                 let object = format!("{revision}:{}", path.as_unix_str());
                 let output = git
-                    .build_command(&["ls-tree", "-z", &object])
+                    .build_command(&["ls-tree", "-z", "--end-of-options", &object])
                     .output()
                     .await?;
                 anyhow::ensure!(
@@ -1931,6 +1947,53 @@ impl GitRepository for RealGitRepository {
                     });
                 }
                 Ok(entries)
+            })
+            .boxed()
+    }
+
+    fn revision_entry(
+        &self,
+        revision: String,
+        path: RepoPath,
+    ) -> BoxFuture<'_, Result<RevisionEntry>> {
+        let git = self.git_binary();
+        self.executor
+            .spawn(async move {
+                let output = git
+                    .build_command(&[
+                        "ls-tree",
+                        "-z",
+                        "--end-of-options",
+                        &revision,
+                        "--",
+                        path.as_unix_str(),
+                    ])
+                    .output()
+                    .await?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "git ls-tree failed for revision {revision:?}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+
+                let output = String::from_utf8(output.stdout)?;
+                let Some(record) = output.split('\0').find(|record| !record.is_empty()) else {
+                    return Ok(RevisionEntry::Missing);
+                };
+                let (metadata, _name) = record
+                    .split_once('\t')
+                    .with_context(|| format!("invalid git ls-tree record: {record:?}"))?;
+                let mut fields = metadata.split_whitespace();
+                let _mode = fields.next();
+                let kind = fields.next().with_context(|| {
+                    format!("missing object type in git ls-tree record: {record:?}")
+                })?;
+                Ok(match kind {
+                    "blob" => RevisionEntry::Blob,
+                    object_type => RevisionEntry::NonBlob {
+                        object_type: object_type.to_owned(),
+                    },
+                })
             })
             .boxed()
     }

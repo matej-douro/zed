@@ -422,6 +422,41 @@ impl GitRepository for FakeGitRepository {
         self.executor.spawn(fut).boxed()
     }
 
+    fn revision_entry(
+        &self,
+        revision: String,
+        path: RepoPath,
+    ) -> BoxFuture<'_, Result<git::repository::RevisionEntry>> {
+        use git::repository::RevisionEntry;
+
+        let fut = self.with_state_async(false, move |state| {
+            if revision.contains('\n') {
+                bail!("revision spec {revision:?} contains a newline");
+            }
+            if state.simulated_unreadable_revisions.contains(&revision) {
+                bail!("simulated failure to read {revision}");
+            }
+            let exists = match revision.as_str() {
+                "" => state.index_contents.contains_key(&path),
+                "HEAD" => state.head_contents.contains_key(&path),
+                _ if state.refs.get("HEAD").map(String::as_str) == Some(revision.as_str()) => {
+                    state.head_contents.contains_key(&path)
+                }
+                _ => state
+                    .commit_history
+                    .iter()
+                    .find(|snapshot| snapshot.sha == revision)
+                    .is_some_and(|snapshot| snapshot.head_contents.contains_key(&path)),
+            };
+            Ok(if exists {
+                RevisionEntry::Blob
+            } else {
+                RevisionEntry::Missing
+            })
+        });
+        self.executor.spawn(fut).boxed()
+    }
+
     fn show(&self, commit: String) -> BoxFuture<'_, Result<CommitDetails>> {
         self.with_state_async(false, move |state| {
             let sha = match state.refs.get(&commit) {
