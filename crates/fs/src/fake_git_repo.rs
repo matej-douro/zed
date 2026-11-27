@@ -77,6 +77,9 @@ pub struct FakeGitRepositoryState {
     pub simulated_graph_error: Option<String>,
     /// Revisions that fail any `load_revisions` call that includes them.
     pub simulated_unreadable_revisions: HashSet<String>,
+    /// Paths that exist at a revision but are not blobs, keyed by revision and
+    /// path with the Git object type such as `tree` or `commit`.
+    pub non_blob_entries: HashMap<(String, RepoPath), String>,
     /// The revisions passed to each `load_revisions` call.
     pub load_revisions_calls: Vec<Vec<String>>,
     pub branches_requiring_force_delete: HashSet<String>,
@@ -106,6 +109,7 @@ impl FakeGitRepositoryState {
             simulated_index_write_error_message: Default::default(),
             simulated_graph_error: None,
             simulated_unreadable_revisions: HashSet::default(),
+            non_blob_entries: HashMap::default(),
             load_revisions_calls: Vec::new(),
             branches_requiring_force_delete: Default::default(),
             worktrees_requiring_force_delete: Default::default(),
@@ -435,6 +439,14 @@ impl GitRepository for FakeGitRepository {
             }
             if state.simulated_unreadable_revisions.contains(&revision) {
                 bail!("simulated failure to read {revision}");
+            }
+            if let Some(object_type) = state
+                .non_blob_entries
+                .get(&(revision.clone(), path.clone()))
+            {
+                return Ok(RevisionEntry::NonBlob {
+                    object_type: object_type.clone(),
+                });
             }
             let exists = match revision.as_str() {
                 "" => state.index_contents.contains_key(&path),

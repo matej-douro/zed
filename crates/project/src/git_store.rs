@@ -12655,6 +12655,68 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_load_optional_revision_text_distinguishes_missing_blob_and_non_blob(
+        cx: &mut TestAppContext,
+    ) {
+        use util::path;
+
+        init_test(cx);
+        let (fs, _, repository) =
+            setup_repository(cx, &[("a.txt", "a.txt at HEAD\n".into())]).await;
+        fs.with_git_state(Path::new(path!("/project/.git")), false, |state| {
+            state
+                .non_blob_entries
+                .insert(("HEAD".into(), repo_path("module")), "commit".into());
+            state
+                .non_blob_entries
+                .insert(("HEAD".into(), repo_path("directory")), "tree".into());
+        })
+        .expect("set non-blob entries");
+
+        let missing = repository
+            .update(cx, |repository, cx| {
+                repository.load_optional_revision_text(repo_path("missing.txt"), "HEAD".into(), cx)
+            })
+            .await
+            .expect("a missing path is not an error");
+        assert_eq!(missing, None);
+
+        let blob = repository
+            .update(cx, |repository, cx| {
+                repository.load_optional_revision_text(repo_path("a.txt"), "HEAD".into(), cx)
+            })
+            .await
+            .expect("a text blob is readable");
+        assert_eq!(blob.as_deref(), Some("a.txt at HEAD\n"));
+
+        let module = repository
+            .update(cx, |repository, cx| {
+                repository.load_optional_revision_text(repo_path("module"), "HEAD".into(), cx)
+            })
+            .await
+            .expect_err("a submodule commit is not a text blob");
+        assert!(
+            module
+                .to_string()
+                .contains("`module` is a commit, not a text blob"),
+            "unexpected error: {module:#}"
+        );
+
+        let directory = repository
+            .update(cx, |repository, cx| {
+                repository.load_optional_revision_text(repo_path("directory"), "HEAD".into(), cx)
+            })
+            .await
+            .expect_err("a directory is not a text blob");
+        assert!(
+            directory
+                .to_string()
+                .contains("`directory` is a tree, not a text blob"),
+            "unexpected error: {directory:#}"
+        );
+    }
+
+    #[gpui::test]
     async fn test_diff_base_loads_fail_when_their_job_is_dropped(cx: &mut TestAppContext) {
         init_test(cx);
         let (_, _, repository) = setup_repository(cx, &[]).await;
