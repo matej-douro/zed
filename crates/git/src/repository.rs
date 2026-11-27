@@ -231,6 +231,12 @@ fn parse_cat_file_commit(sha: Oid, content: &str) -> Option<CommitData> {
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevisionDirectoryEntry {
+    pub name: String,
+    pub is_directory: bool,
+}
+
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct Branch {
     pub is_head: bool,
@@ -816,6 +822,18 @@ pub trait GitRepository: Send + Sync {
 
     fn load_revisions(&self, revisions: Vec<String>)
     -> BoxFuture<'_, Result<Vec<Option<Vec<u8>>>>>;
+
+    /// Lists the immediate children of a directory at an exact revision.
+    ///
+    /// Unlike worktree reads this is content-addressed and does not depend on
+    /// the index or the checkout state. Missing directories are errors.
+    fn list_revision_directory(
+        &self,
+        _revision: String,
+        _path: RepoPath,
+    ) -> BoxFuture<'_, Result<Vec<RevisionDirectoryEntry>>> {
+        async move { bail!("listing a revision directory is not supported") }.boxed()
+    }
 
     fn head_sha(&self) -> BoxFuture<'_, Option<String>> {
         async move {
@@ -1873,6 +1891,46 @@ impl GitRepository for RealGitRepository {
                 drop(stdin);
                 process.output().await?;
                 Ok(results)
+            })
+            .boxed()
+    }
+
+    fn list_revision_directory(
+        &self,
+        revision: String,
+        path: RepoPath,
+    ) -> BoxFuture<'_, Result<Vec<RevisionDirectoryEntry>>> {
+        let git = self.git_binary();
+        self.executor
+            .spawn(async move {
+                let object = format!("{revision}:{}", path.as_unix_str());
+                let output = git
+                    .build_command(&["ls-tree", "-z", &object])
+                    .output()
+                    .await?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "git ls-tree failed for {object:?}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+
+                let output = String::from_utf8(output.stdout)?;
+                let mut entries = Vec::new();
+                for record in output.split('\0').filter(|record| !record.is_empty()) {
+                    let (metadata, name) = record
+                        .split_once('\t')
+                        .with_context(|| format!("invalid git ls-tree record: {record:?}"))?;
+                    let mut fields = metadata.split_whitespace();
+                    let _mode = fields.next();
+                    let kind = fields.next().with_context(|| {
+                        format!("missing object type in git ls-tree record: {record:?}")
+                    })?;
+                    entries.push(RevisionDirectoryEntry {
+                        name: name.to_owned(),
+                        is_directory: kind == "tree",
+                    });
+                }
+                Ok(entries)
             })
             .boxed()
     }

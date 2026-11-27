@@ -41,8 +41,8 @@ use git::{
         Branch, BranchesScanResult, CommitData, CommitDetails, CommitFileStatus, CommitOptions,
         CreateWorktreeTarget, DiffStatType, DiffType, FetchOptions, FileHistoryChangedFileSets,
         GitCommitTemplate, GitRepository, InitialGraphCommitData, LogOrder, LogSource, PushOptions,
-        Remote, RemoteCommandOutput, RepoPath, ResetMode, SearchCommitArgs, UpstreamTrackingStatus,
-        Worktree as GitWorktree, delete_branch_flag, is_binary_content,
+        Remote, RemoteCommandOutput, RepoPath, ResetMode, RevisionDirectoryEntry, SearchCommitArgs,
+        UpstreamTrackingStatus, Worktree as GitWorktree, delete_branch_flag, is_binary_content,
     },
     stash::{GitStash, StashEntry},
     status::{
@@ -10606,6 +10606,55 @@ impl Repository {
         revision: String,
         cx: &App,
     ) -> Task<Result<String>> {
+        let display_path = path.as_unix_str().to_owned();
+        let optional = self.load_optional_revision_text(path, revision.clone(), cx);
+        cx.background_spawn(async move {
+            optional.await?.with_context(|| {
+                format!(
+                    "`{display_path}` is not a text blob at revision {revision} (missing, type change, or submodule)"
+                )
+            })
+        })
+    }
+
+    /// Lists the immediate children of a directory at an exact revision.
+    ///
+    /// Directory contents are content-addressed like [`Self::load_revision_text`], so
+    /// they do not depend on the worktree, index, or a status refresh. The read
+    /// shares the repository's object-read limit. Local repositories only.
+    pub fn list_revision_directory(
+        &self,
+        path: RepoPath,
+        revision: String,
+        cx: &App,
+    ) -> Task<Result<Vec<RevisionDirectoryEntry>>> {
+        let repository_state = self.repository_state.clone();
+        let object_read_limiter = self.object_read_limiter.clone();
+        cx.background_spawn(async move {
+            let _permit = object_read_limiter.acquire_arc().await;
+            match repository_state.await.map_err(|err| anyhow::anyhow!(err))? {
+                RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+                    backend.list_revision_directory(revision, path).await
+                }
+                RepositoryState::Remote(_) => {
+                    bail!("cannot list a revision directory for a remote repository")
+                }
+            }
+        })
+    }
+
+    /// Loads exact file text from a revision, returning `None` when the path is
+    /// absent instead of when it is unreadable.
+    ///
+    /// Optional metadata such as `.zed/overviews/<PR_NUMBER>.tour.json` needs to
+    /// distinguish a missing file from a read failure, while still rejecting
+    /// binary content.
+    pub fn load_optional_revision_text(
+        &self,
+        path: RepoPath,
+        revision: String,
+        cx: &App,
+    ) -> Task<Result<Option<String>>> {
         let repository_state = self.repository_state.clone();
         let object_read_limiter = self.object_read_limiter.clone();
         cx.background_spawn(async move {
@@ -10615,13 +10664,10 @@ impl Repository {
                     let mut contents = backend
                         .load_revisions(vec![format!("{revision}:{}", path.as_unix_str())])
                         .await?;
-                    let content = contents.pop().flatten().with_context(|| {
-                        format!(
-                            "`{}` is not a text blob at revision {revision} (missing, type change, or submodule)",
-                            path.as_unix_str()
-                        )
-                    })?;
-                    decode_git_text(content)
+                    match contents.pop().flatten() {
+                        Some(content) => decode_git_text(content).map(Some),
+                        None => Ok(None),
+                    }
                 }
                 RepositoryState::Remote(_) => {
                     bail!("cannot load revision text for a remote repository")

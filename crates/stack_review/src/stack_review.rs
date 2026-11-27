@@ -1,10 +1,17 @@
 //! Payloads for a read-only stacked pull-request review.
 //!
-//! A review is described by two sidecar JSON payloads: `stack.review.json`
-//! (the stack, its pull requests, and the prose for every PR, directory, and
-//! file) and `stack.tour.json` (an authored sequence of citations into the
-//! review). The payloads carry prose and identity only. Diffs, stats, language
-//! server data, and diagnostics come from git and the editor at review time.
+//! Canonical reviews are committed as one tree document per PR,
+//! `.zed/overviews/<PR_NUMBER>.tree.json`, with optional per-PR tour
+//! documents at `.zed/overviews/<PR_NUMBER>.tour.json`. Each tree document
+//! carries the shared stack metadata and one pull request; each tour document
+//! carries the shared stack metadata and its steps. The review layer discovers
+//! the documents at one metadata ref, checks shared metadata consistency, and
+//! concatenates tour steps in the reconstructed base-most chain order. The
+//! payloads carry prose and identity only. Diffs, stats, language server data,
+//! and diagnostics come from git and the editor at review time.
+//!
+//! [`StackReview`] and [`StackTour`] also describe whole-stack payloads. The
+//! per-PR documents are assembled into those validated values before use.
 //!
 //! # Revisions
 //!
@@ -42,6 +49,25 @@ use serde::{Deserialize, Serialize};
 
 /// The only payload schema this crate accepts.
 pub const SCHEMA_VERSION: u32 = 1;
+
+/// Repository-relative directory holding one tree document per PR.
+pub const OVERVIEWS_DIRECTORY: &str = ".zed/overviews";
+
+/// Suffix of the required per-PR tree document.
+pub const TREE_DOCUMENT_SUFFIX: &str = ".tree.json";
+
+/// Suffix of the optional per-PR tour document.
+pub const TOUR_DOCUMENT_SUFFIX: &str = ".tour.json";
+
+/// Path of the required tree document for a PR number.
+pub fn tree_document_path(number: u64) -> String {
+    format!("{OVERVIEWS_DIRECTORY}/{number}{TREE_DOCUMENT_SUFFIX}")
+}
+
+/// Path of the optional tour document for a PR number.
+pub fn tour_document_path(number: u64) -> String {
+    format!("{OVERVIEWS_DIRECTORY}/{number}{TOUR_DOCUMENT_SUFFIX}")
+}
 
 /// A POSIX-relative path inside a repository.
 ///
@@ -453,7 +479,7 @@ impl StackReview {
         &self.prs
     }
 
-    /// Parses and validates `stack.review.json`.
+    /// Parses and validates a whole-stack review document.
     pub fn parse(json: &str) -> Result<Self, ParseError> {
         let wire: StackReviewWire = serde_json::from_str(json)?;
         wire.try_into()
@@ -769,7 +795,7 @@ impl StackTour {
         &self.steps
     }
 
-    /// Parses and validates `stack.tour.json`.
+    /// Parses and validates a whole-stack tour document.
     pub fn parse(json: &str) -> Result<Self, ParseError> {
         let wire: StackTourWire = serde_json::from_str(json)?;
         wire.try_into()
