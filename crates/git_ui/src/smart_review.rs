@@ -18,10 +18,11 @@ use gpui::{
 use language::{Buffer, Capability, OffsetRangeExt as _, Point};
 use multi_buffer::PathKey;
 use project::{Project, git_store::Repository};
+use serde::Deserialize;
 use settings::Settings;
 use stack_review::{
     DirectoryEntry, FileStatus as StackFileStatus, PullRequest as StackPullRequest,
-    SmartReview as StackReviewModel, StackTour, TourStep as StackTourStep,
+    SmartReview as StackReviewModel, StackReview, StackTour, TourStep as StackTourStep,
 };
 use std::{
     any::{Any, TypeId},
@@ -40,7 +41,9 @@ use workspace::{
 actions!(
     smart_review,
     [
-        /// Deploys the in-memory Smart Review fixture.
+        /// Opens the stack review sidecars for the current branch.
+        DeploySmartReview,
+        /// Deploys the in-memory Smart Review fixture. Development only.
         DeploySmartReviewFixture,
         /// Switches Smart Review to the tree reading.
         ShowTree,
@@ -76,6 +79,12 @@ pub enum SmartReviewProvenance {
         head_ref: String,
     },
     Git {
+        base_sha: String,
+        reviewed_sha: String,
+    },
+    Sidecar {
+        metadata_ref: String,
+        metadata_sha: String,
         base_sha: String,
         reviewed_sha: String,
     },
@@ -207,6 +216,33 @@ struct LoadedPullRequest {
     files: Vec<LoadedFile>,
     base_sha: String,
     reviewed_sha: String,
+}
+
+struct SidecarMetadata {
+    reference: String,
+    sha: String,
+}
+
+struct LoadedSidecars {
+    review: StackReview,
+    tour: Option<StackTour>,
+    metadata: SidecarMetadata,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PullRequestTreeDocument {
+    schema_version: u32,
+    stack: stack_review::Stack,
+    pr: StackPullRequest,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PullRequestTourDocument {
+    schema_version: u32,
+    stack: stack_review::Stack,
+    steps: Vec<StackTourStep>,
 }
 
 struct SmartReviewFileEditor {
@@ -389,9 +425,40 @@ pub struct SmartReview {
 
 impl SmartReview {
     pub(crate) fn register(workspace: &mut Workspace) {
+        workspace.register_action(|workspace, _: &DeploySmartReview, window, cx| {
+            Self::deploy_from_active_repository(workspace, window, cx);
+        });
         workspace.register_action(|workspace, _: &DeploySmartReviewFixture, window, cx| {
             Self::deploy_fixture(workspace, window, cx);
         });
+    }
+
+    fn deploy_from_active_repository(
+        workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let Some(repository) = workspace.project().read(cx).active_repository(cx) else {
+            workspace.show_error("Smart Review requires an active Git repository", cx);
+            return;
+        };
+        let branch = repository.read(cx).snapshot().branch;
+        let Some(branch) = branch else {
+            workspace.show_error(
+                "Smart Review requires a checked-out branch; HEAD is detached",
+                cx,
+            );
+            return;
+        };
+        let metadata_ref = branch.name().to_owned();
+        Self::open_stack_at_revision(
+            repository,
+            metadata_ref,
+            workspace.weak_handle(),
+            window,
+            cx,
+        )
+        .detach_and_notify_err(workspace.weak_handle(), window, cx);
     }
 
     fn deploy_fixture(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
@@ -452,7 +519,56 @@ impl SmartReview {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Entity<Self>>> {
-        Self::open_git(repository, review, None, workspace, window, cx)
+        Self::open_git(
+            repository,
+            review.review().clone(),
+            Some(review.tour().clone()),
+            None,
+            None,
+            workspace,
+            window,
+            cx,
+        )
+    }
+
+    /// Opens the per-PR stack review documents under `.zed/overviews` at an
+    /// explicit metadata ref.
+    ///
+    /// Tree documents are `.zed/overviews/<PR_NUMBER>.tree.json`; tour
+    /// documents are optional `.zed/overviews/<PR_NUMBER>.tour.json`. The
+    /// shared stack metadata and schema version must agree across documents,
+    /// and the PR chain reconstructed from `baseRef`/`headRef` must connect the
+    /// stack base to `stack.headRef`. `metadata_ref` must name that branch,
+    /// either by short name or as `refs/heads/<name>`.
+    ///
+    /// The metadata commit may sit above the reviewed commits. Metadata and code
+    /// are read from that ref and the exact PR commits, so dirty worktree
+    /// contents are ignored. Missing required tree documents, malformed
+    /// documents, a broken or ambiguous chain, inconsistent metadata, a
+    /// mismatched metadata ref, or a code load failure leaves no partial tab. A
+    /// missing tour document simply contributes no steps; if no steps exist, the
+    /// Tour reading is unavailable.
+    pub fn open_stack_at_revision(
+        repository: Entity<Repository>,
+        metadata_ref: impl Into<String>,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Entity<Self>>> {
+        let metadata_ref = metadata_ref.into();
+        window.spawn(cx, async move |cx| {
+            let sidecars = Self::load_sidecars(&repository, &metadata_ref, cx).await?;
+            Self::open_validated(
+                repository,
+                sidecars.review,
+                sidecars.tour,
+                None,
+                Some(sidecars.metadata),
+                workspace,
+                cx,
+            )
+            .await
+        })
     }
 
     /// Opens one explicitly selected PR from a validated stack review.
@@ -469,55 +585,84 @@ impl SmartReview {
     ) -> Task<Result<Entity<Self>>> {
         Self::open_git(
             repository,
-            review,
+            review.review().clone(),
+            Some(review.tour().clone()),
             Some(pull_request_id.into()),
+            None,
             workspace,
             window,
             cx,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_git(
         repository: Entity<Repository>,
-        review: StackReviewModel,
+        review: StackReview,
+        tour: Option<StackTour>,
         pull_request_id: Option<String>,
+        metadata: Option<SidecarMetadata>,
         workspace: WeakEntity<Workspace>,
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Entity<Self>>> {
         window.spawn(cx, async move |cx| {
-            let project = workspace.update(cx, |workspace, _| workspace.project().clone())?;
-            let context_lines = cx.update(|_window, cx| multibuffer_context_lines(cx))?;
-            let stack = review.review().stack().clone();
-            let expand_files = pull_request_id.is_some();
-            let loaded = Self::load_git_stack(
-                &review,
-                pull_request_id.as_deref(),
-                &repository,
-                &project,
-                cx,
-            )
-            .await?;
-            let provenance = Self::git_provenance(&loaded);
-            let tour = if pull_request_id.is_none() {
-                Some(build_tour_view(review.tour(), &loaded)?)
-            } else {
-                None
-            };
-            Self::open_loaded(
-                stack.number,
-                stack.remote,
-                provenance,
-                loaded,
-                expand_files,
+            Self::open_validated(
+                repository,
+                review,
                 tour,
-                project,
+                pull_request_id,
+                metadata,
                 workspace,
-                context_lines,
                 cx,
             )
             .await
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_validated(
+        repository: Entity<Repository>,
+        review: StackReview,
+        tour: Option<StackTour>,
+        pull_request_id: Option<String>,
+        metadata: Option<SidecarMetadata>,
+        workspace: WeakEntity<Workspace>,
+        cx: &mut AsyncWindowContext,
+    ) -> Result<Entity<Self>> {
+        let project = workspace.update(cx, |workspace, _| workspace.project().clone())?;
+        let context_lines = cx.update(|_window, cx| multibuffer_context_lines(cx))?;
+        let stack = review.stack().clone();
+        let expand_files = pull_request_id.is_some();
+        let loaded = Self::load_git_stack(
+            &review,
+            pull_request_id.as_deref(),
+            &repository,
+            &project,
+            cx,
+        )
+        .await?;
+        let provenance = match &metadata {
+            Some(metadata) => Self::sidecar_provenance(&loaded, metadata),
+            None => Self::git_provenance(&loaded),
+        };
+        let tour = match (pull_request_id, tour.as_ref()) {
+            (None, Some(tour)) => Some(build_tour_view(tour, &loaded)?),
+            _ => None,
+        };
+        Self::open_loaded(
+            stack.number,
+            stack.remote,
+            provenance,
+            loaded,
+            expand_files,
+            tour,
+            project,
+            workspace,
+            context_lines,
+            cx,
+        )
+        .await
     }
 
     async fn open_loaded(
@@ -629,38 +774,235 @@ impl SmartReview {
         }
     }
 
+    fn sidecar_provenance(
+        loaded: &[LoadedPullRequest],
+        metadata: &SidecarMetadata,
+    ) -> SmartReviewProvenance {
+        SmartReviewProvenance::Sidecar {
+            metadata_ref: metadata.reference.clone(),
+            metadata_sha: metadata.sha.clone(),
+            base_sha: loaded
+                .first()
+                .map(|pull_request| pull_request.base_sha.clone())
+                .unwrap_or_default(),
+            reviewed_sha: loaded
+                .last()
+                .map(|pull_request| pull_request.reviewed_sha.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    async fn load_sidecars(
+        repository: &Entity<Repository>,
+        metadata_ref: &str,
+        cx: &mut AsyncWindowContext,
+    ) -> Result<LoadedSidecars> {
+        if metadata_ref.trim().is_empty() {
+            bail!("Smart Review requires an explicit metadata ref");
+        }
+
+        let metadata = repository
+            .update(cx, |repository, _| repository.show(metadata_ref.to_owned()))
+            .await
+            .with_context(|| {
+                format!("Smart Review metadata ref `{metadata_ref}` does not resolve to a commit")
+            })??;
+        let metadata_revision = metadata.sha.to_string();
+
+        let overviews_path = RepoPath::new(stack_review::OVERVIEWS_DIRECTORY)
+            .context("invalid Smart Review overviews directory")?;
+        let entries = repository
+            .update(cx, |repository, cx| {
+                repository.list_revision_directory(overviews_path, metadata_revision.clone(), cx)
+            })
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to list `{}` at `{metadata_ref}`",
+                    stack_review::OVERVIEWS_DIRECTORY
+                )
+            })?;
+
+        let mut tree_documents = Vec::new();
+        for entry in entries {
+            if entry.is_directory {
+                continue;
+            }
+            let Some(number) = entry.name.strip_suffix(stack_review::TREE_DOCUMENT_SUFFIX) else {
+                continue;
+            };
+            let number = number.parse::<u64>().with_context(|| {
+                format!("invalid Smart Review tree document name `{}`", entry.name)
+            })?;
+            if number == 0 {
+                bail!(
+                    "invalid Smart Review tree document name `{}`: PR numbers are positive",
+                    entry.name
+                );
+            }
+            tree_documents.push((number, entry.name));
+        }
+        tree_documents.sort_by_key(|(number, _)| *number);
+        if tree_documents.is_empty() {
+            bail!(
+                "`{}` at `{metadata_ref}` contains no `{}` tree documents",
+                stack_review::OVERVIEWS_DIRECTORY,
+                stack_review::TREE_DOCUMENT_SUFFIX
+            );
+        }
+        for pair in tree_documents.windows(2) {
+            if pair[0].0 == pair[1].0 {
+                bail!(
+                    "duplicate Smart Review tree documents for PR #{}: `{}` and `{}`",
+                    pair[0].0,
+                    pair[0].1,
+                    pair[1].1
+                );
+            }
+        }
+
+        let mut common_stack: Option<stack_review::Stack> = None;
+        let mut pull_requests = Vec::with_capacity(tree_documents.len());
+        for (number, name) in tree_documents {
+            let path = RepoPath::new(&format!("{}/{name}", stack_review::OVERVIEWS_DIRECTORY))
+                .with_context(|| format!("invalid Smart Review tree document path `{name}`"))?;
+            let json = repository
+                .update(cx, |repository, cx| {
+                    repository.load_revision_text(path, metadata_revision.clone(), cx)
+                })
+                .await
+                .with_context(|| format!("failed to read `{name}` at `{metadata_ref}`"))?;
+            let document: PullRequestTreeDocument = serde_json::from_str(&json)
+                .with_context(|| format!("invalid `{name}` at `{metadata_ref}`"))?;
+            if document.schema_version != stack_review::SCHEMA_VERSION {
+                bail!(
+                    "`{name}` uses schemaVersion {}; Smart Review supports {}",
+                    document.schema_version,
+                    stack_review::SCHEMA_VERSION
+                );
+            }
+            if document.pr.number != number {
+                bail!(
+                    "`{name}` describes PR #{}; the file name requires PR #{number}",
+                    document.pr.number
+                );
+            }
+            match &common_stack {
+                Some(stack) if stack != &document.stack => {
+                    bail!("`{name}` has stack metadata that differs from the other documents")
+                }
+                Some(_) => {}
+                None => common_stack = Some(document.stack.clone()),
+            }
+            StackReview::new(document.stack.clone(), vec![document.pr.clone()])
+                .with_context(|| format!("invalid `{name}` at `{metadata_ref}`"))?;
+            pull_requests.push(document.pr);
+        }
+
+        let stack = common_stack.context("Smart Review found no stack metadata")?;
+        if !refs_correspond(metadata_ref, &stack.head_ref) {
+            bail!(
+                "Smart Review metadata ref `{metadata_ref}` does not match stack.headRef `{}`",
+                stack.head_ref
+            );
+        }
+        let review = StackReview::new(stack.clone(), pull_requests).with_context(|| {
+            format!("Smart Review tree documents at `{metadata_ref}` do not agree")
+        })?;
+        let ordered_pull_requests = order_pull_requests(&review)?
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        let review = StackReview::new(stack.clone(), ordered_pull_requests)
+            .with_context(|| format!("Smart Review stack at `{metadata_ref}` is invalid"))?;
+
+        let mut tour_steps = Vec::new();
+        let mut has_tour = false;
+        for pull_request in review.prs() {
+            let name = format!(
+                "{}{}",
+                pull_request.number,
+                stack_review::TOUR_DOCUMENT_SUFFIX
+            );
+            let path = RepoPath::new(&format!("{}/{name}", stack_review::OVERVIEWS_DIRECTORY))
+                .with_context(|| format!("invalid Smart Review tour document path `{name}`"))?;
+            let json = repository
+                .update(cx, |repository, cx| {
+                    repository.load_optional_revision_text(path, metadata_revision.clone(), cx)
+                })
+                .await
+                .with_context(|| format!("failed to read `{name}` at `{metadata_ref}`"))?;
+            let Some(json) = json else {
+                continue;
+            };
+            has_tour = true;
+            let document: PullRequestTourDocument = serde_json::from_str(&json)
+                .with_context(|| format!("invalid `{name}` at `{metadata_ref}`"))?;
+            if document.schema_version != stack_review::SCHEMA_VERSION {
+                bail!(
+                    "`{name}` uses schemaVersion {}; Smart Review supports {}",
+                    document.schema_version,
+                    stack_review::SCHEMA_VERSION
+                );
+            }
+            if document.stack != stack {
+                bail!("`{name}` has stack metadata that differs from the tree documents");
+            }
+            let tour = StackTour::new(stack.number, document.steps)
+                .with_context(|| format!("invalid `{name}` at `{metadata_ref}`"))?;
+            tour_steps.extend(tour.steps().iter().cloned());
+        }
+        let tour = if has_tour {
+            Some(StackTour::new(stack.number, tour_steps).with_context(|| {
+                format!("Smart Review tour documents at `{metadata_ref}` do not agree")
+            })?)
+        } else {
+            None
+        };
+        if let Some(tour) = tour.as_ref() {
+            StackReviewModel::new(review.clone(), tour.clone()).with_context(|| {
+                format!("Smart Review documents at `{metadata_ref}` do not agree")
+            })?;
+        }
+
+        Ok(LoadedSidecars {
+            review,
+            tour,
+            metadata: SidecarMetadata {
+                reference: metadata_ref.to_owned(),
+                sha: metadata_revision,
+            },
+        })
+    }
+
     async fn load_git_stack(
-        review: &StackReviewModel,
+        review: &StackReview,
         pull_request_id: Option<&str>,
         repository: &Entity<Repository>,
         project: &Entity<Project>,
         cx: &mut AsyncWindowContext,
     ) -> Result<Vec<LoadedPullRequest>> {
-        let stack_review = review.review();
         let mut selected = Vec::new();
         match pull_request_id {
             Some(pull_request_id) => {
                 if pull_request_id.trim().is_empty() {
                     bail!("Smart Review requires a PR id");
                 }
-                let pull_request =
-                    stack_review
-                        .pull_request(pull_request_id)
-                        .with_context(|| {
-                            format!(
-                                "Smart Review stack #{} has no PR `{pull_request_id}`",
-                                stack_review.stack().number
-                            )
-                        })?;
+                let pull_request = review.pull_request(pull_request_id).with_context(|| {
+                    format!(
+                        "Smart Review stack #{} has no PR `{pull_request_id}`",
+                        review.stack().number
+                    )
+                })?;
                 selected.push(pull_request);
             }
-            None => selected.extend(stack_review.prs()),
+            None => selected.extend(review.prs()),
         }
 
         if selected.is_empty() {
             bail!(
                 "Smart Review stack #{} has no pull requests",
-                stack_review.stack().number
+                review.stack().number
             );
         }
 
@@ -786,7 +1128,7 @@ impl SmartReview {
         if let Some((path, _)) = tree_diff
             .entries
             .iter()
-            .find(|(path, _)| !listed_paths.contains(*path))
+            .find(|(path, _)| !listed_paths.contains(*path) && !is_overview_metadata_path(path))
         {
             bail!(
                 "PR #{} does not list changed path `{}` between {} and {}; Smart Review only supports added, modified, and deleted text files",
@@ -1410,6 +1752,25 @@ impl SmartReview {
                 }
                 label
             }
+            SmartReviewProvenance::Sidecar {
+                metadata_ref,
+                metadata_sha,
+                base_sha,
+                reviewed_sha,
+            } => {
+                let mut label = format!(
+                    "Sidecar {} @ {} ({}) · base {} → reviewed {}",
+                    stack_review::OVERVIEWS_DIRECTORY,
+                    metadata_ref,
+                    short_sha(metadata_sha),
+                    short_sha(base_sha),
+                    short_sha(reviewed_sha)
+                );
+                if self.pull_requests.len() > 1 {
+                    label.push_str(&format!(" · {} PRs", self.pull_requests.len()));
+                }
+                label
+            }
         }
     }
 
@@ -2003,7 +2364,9 @@ fn fixture_stack_pull_request(
         SmartReviewProvenance::Fixture { base_ref, head_ref } => {
             (base_ref.clone(), head_ref.clone())
         }
-        SmartReviewProvenance::Git { .. } => (String::new(), String::new()),
+        SmartReviewProvenance::Git { .. } | SmartReviewProvenance::Sidecar { .. } => {
+            (String::new(), String::new())
+        }
     };
     let files = payload
         .pull_request
@@ -2881,8 +3244,65 @@ fn status_color(status: SmartReviewFileStatus) -> Color {
     }
 }
 
+fn order_pull_requests(review: &StackReview) -> Result<Vec<&StackPullRequest>> {
+    let stack = review.stack();
+    let mut remaining = review.prs().iter().collect::<Vec<_>>();
+    let mut ordered = Vec::with_capacity(remaining.len());
+    let mut current_head = stack.base_ref.clone();
+
+    while !remaining.is_empty() {
+        let matches = remaining
+            .iter()
+            .enumerate()
+            .filter(|(_, pull_request)| refs_correspond(&pull_request.base_ref, &current_head))
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        let index = match matches.as_slice() {
+            [index] => *index,
+            [] => bail!(
+                "Smart Review stack chain is broken: no PR bases on `{current_head}`; remaining PRs: {}",
+                remaining
+                    .iter()
+                    .map(|pull_request| pull_request.number.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            _ => bail!(
+                "Smart Review stack chain is ambiguous: {} PRs base on `{current_head}`",
+                matches.len()
+            ),
+        };
+        let pull_request = remaining.remove(index);
+        current_head = pull_request.head_ref.clone();
+        ordered.push(pull_request);
+    }
+
+    if !refs_correspond(&current_head, &stack.head_ref) {
+        bail!(
+            "Smart Review stack chain ends at `{current_head}` but stack.headRef is `{}`",
+            stack.head_ref
+        );
+    }
+    Ok(ordered)
+}
+
 fn short_sha(sha: &str) -> &str {
     sha.get(..git::SHORT_SHA_LENGTH).unwrap_or(sha)
+}
+
+fn refs_correspond(left: &str, right: &str) -> bool {
+    fn normalize(reference: &str) -> &str {
+        reference.strip_prefix("refs/heads/").unwrap_or(reference)
+    }
+    normalize(left) == normalize(right)
+}
+
+fn is_overview_metadata_path(path: &RepoPath) -> bool {
+    let path = path.as_unix_str();
+    path == stack_review::OVERVIEWS_DIRECTORY
+        || path
+            .strip_prefix(stack_review::OVERVIEWS_DIRECTORY)
+            .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
 #[cfg(test)]
@@ -3154,6 +3574,317 @@ mod tests {
             );
         }
         pull_request
+    }
+
+    fn sidecar_stack() -> stack_review::Stack {
+        stack_review::Stack {
+            number: 42,
+            remote: "github.com/zed-industries/zed".into(),
+            base_ref: "main".into(),
+            head_ref: "review/stack".into(),
+        }
+    }
+
+    fn write_tree_document(
+        root: &Path,
+        stack: &stack_review::Stack,
+        pull_request: &stack_review::PullRequest,
+    ) {
+        let document = json!({
+            "schemaVersion": stack_review::SCHEMA_VERSION,
+            "stack": stack,
+            "pr": pull_request,
+        });
+        write_worktree_file(
+            root,
+            &stack_review::tree_document_path(pull_request.number),
+            &serde_json::to_string_pretty(&document).expect("serialize tree document"),
+        );
+    }
+
+    fn write_tour_document(
+        root: &Path,
+        stack: &stack_review::Stack,
+        number: u64,
+        steps: &[stack_review::TourStep],
+    ) {
+        let document = json!({
+            "schemaVersion": stack_review::SCHEMA_VERSION,
+            "stack": stack,
+            "steps": steps,
+        });
+        write_worktree_file(
+            root,
+            &stack_review::tour_document_path(number),
+            &serde_json::to_string_pretty(&document).expect("serialize tour document"),
+        );
+    }
+
+    struct SidecarFixture {
+        _tree: util::test::TempTree,
+        root: PathBuf,
+        base_sha: String,
+        second_sha: String,
+        metadata_sha: String,
+        metadata_ref: String,
+        first: stack_review::PullRequest,
+        second: stack_review::PullRequest,
+    }
+
+    fn build_sidecar_fixture(include_tour: bool) -> SidecarFixture {
+        let transport_base = indoc! {r#"
+            use std::time::Duration;
+
+            pub struct Transport {
+                retries: u32,
+            }
+
+            impl Transport {
+                pub fn retry_delay(&self) -> Duration {
+                    Duration::from_millis(100)
+                }
+            }
+        "#};
+        let transport_one = indoc! {r#"
+            use std::time::Duration;
+
+            pub struct Transport {
+                retries: u32,
+                backoff: Duration,
+            }
+
+            impl Transport {
+                pub fn retry_delay(&self, attempt: u32) -> Duration {
+                    self.backoff * 2u32.saturating_pow(attempt)
+                }
+            }
+        "#};
+        let transport_two = indoc! {r#"
+            use std::time::Duration;
+
+            pub struct Transport {
+                retries: u32,
+                backoff: Duration,
+                jitter: Duration,
+            }
+
+            impl Transport {
+                pub fn retry_delay(&self, attempt: u32) -> Duration {
+                    self.backoff * 2u32.saturating_pow(attempt) + self.jitter
+                }
+            }
+        "#};
+        let guide_base = "# Replay guide\n\nRetries share one transport.\n";
+        let guide_one = "# Replay guide\n\nRetries share one transport and are audited.\n";
+
+        let tree = util::test::TempTree::new(json!({
+            "project": {
+                ".git": {},
+            }
+        }));
+        let root = tree.path().join("project");
+        write_worktree_file(&root, "crates/replay/transport.rs", transport_base);
+        write_worktree_file(&root, "docs/guide.md", guide_base);
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-m", "base"]);
+        let base_sha = git(&root, &["rev-parse", "HEAD"]);
+
+        write_worktree_file(&root, "crates/replay/transport.rs", transport_one);
+        write_worktree_file(&root, "docs/guide.md", guide_one);
+        write_worktree_file(&root, ".zed/overviews/900.tree.json", "{}\n");
+        write_worktree_file(&root, ".zed/overviews/900.tour.json", "{}\n");
+        write_worktree_file(&root, ".zed/overviews/101.tree.json", "{}\n");
+        write_worktree_file(&root, ".zed/overviews/101.tour.json", "{}\n");
+        let first_sha = commit_all(&root, "first");
+
+        write_worktree_file(&root, "crates/replay/transport.rs", transport_two);
+        let second_sha = commit_all(&root, "second");
+
+        git(&root, &["checkout", "-b", "review/stack"]);
+        let stack = sidecar_stack();
+        let first = with_dir_overviews(
+            stack_review::PullRequest {
+                id: "p1".into(),
+                number: 900,
+                title: "Add exponential backoff".into(),
+                base_ref: "main".into(),
+                base_sha: base_sha.clone(),
+                head_ref: "review/one".into(),
+                reviewed_sha: first_sha.clone(),
+                overview: "The transport computes its retry delay from the attempt number.".into(),
+                dir_overviews: Default::default(),
+                files: vec![
+                    changed_file_with_overview(
+                        "crates/replay/transport.rs",
+                        stack_review::FileStatus::Modified,
+                        "Backoff replaces the fixed retry delay.",
+                    ),
+                    changed_file_with_overview(
+                        "docs/guide.md",
+                        stack_review::FileStatus::Modified,
+                        "The guide documents the retry policy change.",
+                    ),
+                ],
+            },
+            &[
+                ("crates", "Crates overview: replay owns retry policy."),
+                ("crates/replay", "Replay overview: transport gains backoff."),
+                ("docs", "Docs overview: the guide covers retry semantics."),
+            ],
+        );
+        let second = with_dir_overviews(
+            stack_review::PullRequest {
+                id: "p2".into(),
+                number: 101,
+                title: "Add jitter to backoff".into(),
+                base_ref: "review/one".into(),
+                base_sha: first_sha,
+                head_ref: "review/stack".into(),
+                reviewed_sha: second_sha.clone(),
+                overview: "The same transport now adds jitter on top of the backoff.".into(),
+                dir_overviews: Default::default(),
+                files: vec![changed_file_with_overview(
+                    "crates/replay/transport.rs",
+                    stack_review::FileStatus::Modified,
+                    "Jitter is added to the backoff delay.",
+                )],
+            },
+            &[
+                ("crates", "Crates overview: replay owns retry policy."),
+                ("crates/replay", "Replay overview: jitter refines backoff."),
+            ],
+        );
+
+        write_tree_document(&root, &stack, &first);
+        write_tree_document(&root, &stack, &second);
+        if include_tour {
+            write_tour_document(
+                &root,
+                &stack,
+                900,
+                &[
+                    tour_step(
+                        "intro",
+                        "Overview",
+                        "Stack",
+                        "Two PRs move retry policy from backoff to jitter",
+                        1,
+                        None,
+                        &["The stack starts with backoff, then adds jitter."],
+                        &[],
+                        &[],
+                        &[],
+                    ),
+                    tour_step(
+                        "first",
+                        "PR #900",
+                        "Backoff",
+                        "Backoff replaces the fixed retry delay",
+                        2,
+                        Some("p1"),
+                        &["`retry_delay` now grows with the attempt number."],
+                        &[],
+                        &[(
+                            "p1",
+                            "crates/replay/transport.rs",
+                            "Start with the delay calculation in the first PR.",
+                        )],
+                        &[],
+                    ),
+                ],
+            );
+            write_tour_document(
+                &root,
+                &stack,
+                101,
+                &[
+                    tour_step(
+                        "second",
+                        "PR #101",
+                        "Jitter",
+                        "Jitter refines the backoff",
+                        2,
+                        Some("p2"),
+                        &["The same file now adds jitter to the delay."],
+                        &[],
+                        &[(
+                            "p2",
+                            "crates/replay/transport.rs",
+                            "Compare the same path in the second PR.",
+                        )],
+                        &[],
+                    ),
+                    tour_step(
+                        "wrap",
+                        "Wrap-up",
+                        "Ship",
+                        "Both PRs keep the public retry helper",
+                        1,
+                        None,
+                        &["The helper keeps its name for callers."],
+                        &[],
+                        &[],
+                        &[],
+                    ),
+                ],
+            );
+        } else {
+            std::fs::remove_file(root.join(stack_review::tour_document_path(900)))
+                .expect("remove first tour placeholder");
+            std::fs::remove_file(root.join(stack_review::tour_document_path(101)))
+                .expect("remove second tour placeholder");
+        }
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-m", "metadata"]);
+        let metadata_sha = git(&root, &["rev-parse", "HEAD"]);
+        let metadata_ref = git(&root, &["branch", "--show-current"]);
+
+        write_worktree_file(&root, "crates/replay/transport.rs", "dirty worktree\n");
+        write_worktree_file(&root, "untracked.txt", "not part of the review\n");
+
+        SidecarFixture {
+            _tree: tree,
+            root,
+            base_sha,
+            second_sha,
+            metadata_sha,
+            metadata_ref,
+            first,
+            second,
+        }
+    }
+
+    async fn open_sidecars_in(
+        cx: &mut VisualTestContext,
+        repository: &Entity<Repository>,
+        workspace: &Entity<Workspace>,
+        metadata_ref: &str,
+    ) -> Result<Entity<SmartReview>> {
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                SmartReview::open_stack_at_revision(
+                    repository.clone(),
+                    metadata_ref,
+                    workspace.weak_handle(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+    }
+
+    fn smart_review_tab_count(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> usize {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace.items_of_type::<SmartReview>(cx).count()
+        })
+    }
+    async fn assert_sidecar_open_fails(cx: &mut TestAppContext, fixture: &SidecarFixture) {
+        let (repository, workspace, window) = real_workspace(cx, &fixture.root).await;
+        let mut visual = VisualTestContext::from_window(window, cx);
+        let result =
+            open_sidecars_in(&mut visual, &repository, &workspace, &fixture.metadata_ref).await;
+        assert!(result.is_err(), "invalid sidecar metadata must fail");
+        assert_eq!(smart_review_tab_count(&workspace, &mut visual), 0);
     }
 
     fn file_editor_weak(
@@ -4901,6 +5632,326 @@ mod tests {
             0,
             "failed stack loading must not create a partial tab"
         );
+    }
+
+    #[gpui::test]
+    async fn test_sidecar_review_assembles_per_pr_documents_in_chain_order(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx, DiffViewStyle::Unified);
+        cx.executor().allow_parking();
+
+        let fixture = build_sidecar_fixture(true);
+        let (repository, workspace, window) = real_workspace(cx, &fixture.root).await;
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let smart_review =
+            open_sidecars_in(&mut cx, &repository, &workspace, &fixture.metadata_ref)
+                .await
+                .expect("open sidecar-backed Smart Review");
+        cx.run_until_parked();
+
+        assert_eq!(
+            smart_review.read_with(&mut cx, |review, _| review
+                .pull_requests
+                .iter()
+                .map(|pull_request| (pull_request.id.clone(), pull_request.number))
+                .collect::<Vec<_>>()),
+            vec![("p1".into(), 900), ("p2".into(), 101)],
+            "chain order must not follow PR number order"
+        );
+        assert_eq!(
+            smart_review.read_with(&mut cx, |review, _| review
+                .pull_requests
+                .iter()
+                .flat_map(|pull_request| pull_request.files.iter())
+                .map(|file| file.path.clone())
+                .collect::<Vec<String>>()),
+            vec![
+                "crates/replay/transport.rs".to_owned(),
+                "docs/guide.md".to_owned(),
+                "crates/replay/transport.rs".to_owned(),
+            ],
+            "overview documents must not appear as code files"
+        );
+        assert!(smart_review.read_with(&mut cx, |review, _| {
+            review
+                .pull_requests
+                .iter()
+                .flat_map(|pull_request| pull_request.files.iter())
+                .all(|file| !file.path.starts_with(".zed/overviews/"))
+        }));
+
+        toggle_collapse_all_in(&smart_review, &mut cx).expect("collapse all");
+        toggle_collapse_all_in(&smart_review, &mut cx).expect("expand all");
+
+        let first_editor =
+            file_editor_for(&smart_review, &mut cx, "p1", "crates/replay/transport.rs")
+                .expect("first PR transport editor");
+        let (first_base, first_head, _, _, _, _) = editor_texts(&first_editor, &mut cx);
+        let second_editor =
+            file_editor_for(&smart_review, &mut cx, "p2", "crates/replay/transport.rs")
+                .expect("second PR transport editor");
+        let (second_base, second_head, _, _, _, _) = editor_texts(&second_editor, &mut cx);
+        assert!(first_base.contains("Duration::from_millis(100)"));
+        assert!(first_head.contains("saturating_pow(attempt)"));
+        assert_eq!(second_base, first_head);
+        assert!(second_head.contains("jitter: Duration"));
+        assert!(!first_head.contains("dirty worktree"));
+        assert!(!second_head.contains("dirty worktree"));
+
+        let (steps, notes) = smart_review.read_with(&mut cx, |review, _| {
+            let tour = review.tour.as_ref().expect("tour documents should load");
+            let steps = tour
+                .steps
+                .iter()
+                .map(|step| step.id.clone())
+                .collect::<Vec<_>>();
+            let notes = tour
+                .steps
+                .iter()
+                .flat_map(|step| step.citations.iter())
+                .map(|citation| {
+                    (
+                        citation.pull_request_id.clone(),
+                        citation.path.clone(),
+                        citation.note.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            (steps, notes)
+        });
+        assert_eq!(steps, vec!["intro", "first", "second", "wrap"]);
+        assert_eq!(
+            notes,
+            vec![
+                (
+                    "p1".into(),
+                    "crates/replay/transport.rs".into(),
+                    "Start with the delay calculation in the first PR.".into()
+                ),
+                (
+                    "p2".into(),
+                    "crates/replay/transport.rs".into(),
+                    "Compare the same path in the second PR.".into()
+                ),
+            ]
+        );
+
+        let label = smart_review.read_with(&mut cx, |review, _| review.provenance_label());
+        assert!(label.contains(stack_review::OVERVIEWS_DIRECTORY), "{label}");
+        assert!(label.contains(&fixture.metadata_ref), "{label}");
+        assert!(label.contains(short_sha(&fixture.metadata_sha)), "{label}");
+        assert!(label.contains(short_sha(&fixture.base_sha)), "{label}");
+        assert!(label.contains(short_sha(&fixture.second_sha)), "{label}");
+        assert!(!label.contains("fixture"), "{label}");
+    }
+
+    #[gpui::test]
+    async fn test_sidecar_review_ignores_overview_documents_in_code_diff(cx: &mut TestAppContext) {
+        init_test(cx, DiffViewStyle::Unified);
+        cx.executor().allow_parking();
+
+        let fixture = build_sidecar_fixture(true);
+        let (repository, workspace, window) = real_workspace(cx, &fixture.root).await;
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let smart_review =
+            open_sidecars_in(&mut cx, &repository, &workspace, &fixture.metadata_ref)
+                .await
+                .expect("the reviewed commit may contain overview placeholders");
+
+        assert!(smart_review.read_with(&mut cx, |review, _| {
+            review
+                .pull_requests
+                .iter()
+                .flat_map(|pull_request| pull_request.files.iter())
+                .all(|file| !file.path.starts_with(".zed/overviews/"))
+        }));
+        assert_eq!(smart_review_tab_count(&workspace, &mut cx), 1);
+    }
+
+    #[gpui::test]
+    async fn test_sidecar_review_missing_tour_documents_disable_tour(cx: &mut TestAppContext) {
+        init_test(cx, DiffViewStyle::Unified);
+        cx.executor().allow_parking();
+
+        let fixture = build_sidecar_fixture(false);
+        let (repository, workspace, window) = real_workspace(cx, &fixture.root).await;
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let smart_review =
+            open_sidecars_in(&mut cx, &repository, &workspace, &fixture.metadata_ref)
+                .await
+                .expect("open sidecar-backed Smart Review without a tour");
+        cx.run_until_parked();
+
+        assert!(smart_review.read_with(&mut cx, |review, _| review.tour.is_none()));
+        switch_mode_in(&smart_review, &mut cx, SmartReviewMode::Tour).expect("switch mode");
+        assert_eq!(
+            smart_review.read_with(&mut cx, |review, _| review.mode),
+            SmartReviewMode::Tree
+        );
+    }
+
+    #[gpui::test]
+    async fn test_sidecar_review_requires_every_tree_document(cx: &mut TestAppContext) {
+        init_test(cx, DiffViewStyle::Unified);
+        cx.executor().allow_parking();
+
+        let fixture = build_sidecar_fixture(true);
+        let second_tree = stack_review::tree_document_path(101);
+        git(&fixture.root, &["rm", second_tree.as_str()]);
+        commit_all(&fixture.root, "remove second tree document");
+        let (repository, workspace, window) = real_workspace(cx, &fixture.root).await;
+        let mut cx = VisualTestContext::from_window(window, cx);
+
+        let result =
+            open_sidecars_in(&mut cx, &repository, &workspace, &fixture.metadata_ref).await;
+        assert!(result.is_err(), "a missing tree document must fail");
+        assert_eq!(smart_review_tab_count(&workspace, &mut cx), 0);
+    }
+
+    #[gpui::test]
+    async fn test_sidecar_review_rejects_malformed_documents(cx: &mut TestAppContext) {
+        init_test(cx, DiffViewStyle::Unified);
+        cx.executor().allow_parking();
+
+        let fixture = build_sidecar_fixture(true);
+        write_worktree_file(
+            &fixture.root,
+            &stack_review::tree_document_path(900),
+            "{ not json",
+        );
+        commit_all(&fixture.root, "malformed tree document");
+        let (repository, workspace, window) = real_workspace(cx, &fixture.root).await;
+        let mut visual = VisualTestContext::from_window(window, cx);
+        let result =
+            open_sidecars_in(&mut visual, &repository, &workspace, &fixture.metadata_ref).await;
+        assert!(result.is_err(), "malformed JSON must fail");
+        assert_eq!(smart_review_tab_count(&workspace, &mut visual), 0);
+    }
+
+    #[gpui::test]
+    async fn test_sidecar_review_rejects_duplicate_ids_and_inconsistent_stack_metadata(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx, DiffViewStyle::Unified);
+        cx.executor().allow_parking();
+
+        let fixture = build_sidecar_fixture(true);
+        let mut duplicate = fixture.second.clone();
+        duplicate.id = fixture.first.id.clone();
+        write_tree_document(&fixture.root, &sidecar_stack(), &duplicate);
+        commit_all(&fixture.root, "duplicate PR id");
+        assert_sidecar_open_fails(cx, &fixture).await;
+
+        let fixture = build_sidecar_fixture(true);
+        let mut other_stack = sidecar_stack();
+        other_stack.remote = "github.com/example/other".into();
+        write_tree_document(&fixture.root, &other_stack, &fixture.first);
+        commit_all(&fixture.root, "inconsistent stack metadata");
+        assert_sidecar_open_fails(cx, &fixture).await;
+    }
+
+    #[gpui::test]
+    async fn test_sidecar_review_rejects_malformed_tour_documents(cx: &mut TestAppContext) {
+        init_test(cx, DiffViewStyle::Unified);
+        cx.executor().allow_parking();
+
+        let fixture = build_sidecar_fixture(true);
+        write_worktree_file(
+            &fixture.root,
+            &stack_review::tour_document_path(900),
+            "{ not json",
+        );
+        commit_all(&fixture.root, "malformed tour document");
+        assert_sidecar_open_fails(cx, &fixture).await;
+    }
+
+    #[gpui::test]
+    async fn test_sidecar_review_rejects_validation_failures(cx: &mut TestAppContext) {
+        init_test(cx, DiffViewStyle::Unified);
+        cx.executor().allow_parking();
+
+        let fixture = build_sidecar_fixture(true);
+        let mut invalid = fixture.first.clone();
+        invalid
+            .dir_overviews
+            .retain(|path, _| path.as_str() != "crates/replay");
+        write_tree_document(&fixture.root, &sidecar_stack(), &invalid);
+        commit_all(&fixture.root, "invalid tree document");
+        let (repository, workspace, window) = real_workspace(cx, &fixture.root).await;
+        let mut visual = VisualTestContext::from_window(window, cx);
+        let result =
+            open_sidecars_in(&mut visual, &repository, &workspace, &fixture.metadata_ref).await;
+        assert!(result.is_err(), "validation failures must fail");
+        assert_eq!(smart_review_tab_count(&workspace, &mut visual), 0);
+    }
+
+    #[gpui::test]
+    async fn test_sidecar_review_rejects_wrong_metadata_ref_and_stack_tip(cx: &mut TestAppContext) {
+        init_test(cx, DiffViewStyle::Unified);
+        cx.executor().allow_parking();
+
+        let fixture = build_sidecar_fixture(true);
+        let (repository, workspace, window) = real_workspace(cx, &fixture.root).await;
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let missing =
+            open_sidecars_in(&mut cx, &repository, &workspace, "missing-metadata-ref").await;
+        assert!(missing.is_err(), "an unknown metadata ref must fail");
+        assert_eq!(smart_review_tab_count(&workspace, &mut cx), 0);
+
+        let mut wrong_stack = sidecar_stack();
+        wrong_stack.head_ref = "review/other".into();
+        write_tree_document(&fixture.root, &wrong_stack, &fixture.first);
+        write_tree_document(&fixture.root, &wrong_stack, &fixture.second);
+        commit_all(&fixture.root, "wrong stack tip");
+        let wrong_tip =
+            open_sidecars_in(&mut cx, &repository, &workspace, &fixture.metadata_ref).await;
+        assert!(wrong_tip.is_err(), "metadata ref must match stack.headRef");
+        assert_eq!(smart_review_tab_count(&workspace, &mut cx), 0);
+    }
+
+    #[gpui::test]
+    async fn test_deploy_smart_review_reports_missing_repository_and_detached_head(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx, DiffViewStyle::Unified);
+        cx.executor().allow_parking();
+
+        let project = test_project(cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let window = cx.windows()[0];
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        let mut visual = VisualTestContext::from_window(window, cx);
+        workspace.update_in(&mut visual, |workspace, window, cx| {
+            SmartReview::deploy_from_active_repository(workspace, window, cx);
+        });
+        visual.run_until_parked();
+        assert!(
+            !workspace
+                .read_with(&mut visual, |workspace, _| workspace.notification_ids())
+                .is_empty(),
+            "missing repository should show an error"
+        );
+        assert_eq!(smart_review_tab_count(&workspace, &mut visual), 0);
+        drop(visual);
+
+        let (_tree, root, _) = init_git_project(json!({ "README.md": "base\n" }));
+        git(&root, &["checkout", "--detach"]);
+        let (_repository, workspace, window) = real_workspace(cx, &root).await;
+        let mut visual = VisualTestContext::from_window(window, cx);
+        workspace.update_in(&mut visual, |workspace, window, cx| {
+            SmartReview::deploy_from_active_repository(workspace, window, cx);
+        });
+        visual.run_until_parked();
+        assert!(
+            !workspace
+                .read_with(&mut visual, |workspace, _| workspace.notification_ids())
+                .is_empty(),
+            "detached HEAD should show an error"
+        );
+        assert_eq!(smart_review_tab_count(&workspace, &mut visual), 0);
     }
 
     #[test]
@@ -6805,6 +7856,186 @@ mod tests {
             &mut headless,
             window_handle,
             Path::new("/workspace/opendesign-review/tour-smart-review-gpui.png"),
+        );
+    }
+    #[test]
+    #[ignore = "renders a PNG through the headless wgpu renderer; run explicitly"]
+    fn render_sidecar_smart_review_headless() {
+        let fixture = build_sidecar_fixture(true);
+
+        let text_system = Arc::new(CosmicTextSystem::new("sans"));
+        let mut headless = HeadlessAppContext::with_platform(text_system, Arc::new(Assets), || {
+            gpui_platform::current_headless_renderer()
+        });
+        headless.allow_parking();
+
+        let app_state = headless.update(headless_real_fs_app_state);
+        let project = headless.update(|cx| {
+            Project::local(
+                app_state.client.clone(),
+                app_state.node_runtime.clone(),
+                app_state.user_store.clone(),
+                app_state.languages.clone(),
+                app_state.fs.clone(),
+                None,
+                LocalProjectFlags {
+                    init_worktree_trust: false,
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        let window = headless
+            .open_window(size(px(1440.0), px(1100.0)), |window, cx| {
+                cx.new(|cx| Workspace::new(None, project.clone(), app_state.clone(), window, cx))
+            })
+            .expect("headless window");
+        headless.run_until_parked();
+
+        let workspace = window.root(&mut headless).expect("window root");
+        let window_handle: AnyWindowHandle = window.into();
+
+        let setup_done = Rc::new(RefCell::new(false));
+        headless.update(|cx| {
+            let project = project.clone();
+            let root = fixture.root.clone();
+            let setup_done = setup_done.clone();
+            cx.spawn(async move |cx| {
+                project
+                    .update(cx, |project, cx| project.create_worktree(&root, true, cx))
+                    .await
+                    .expect("create real Git worktree");
+                project
+                    .update(cx, |project, cx| project.git_scans_complete(cx))
+                    .await;
+                *setup_done.borrow_mut() = true;
+            })
+            .detach();
+        });
+        for _ in 0..500 {
+            headless.run_until_parked();
+            if *setup_done.borrow() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            *setup_done.borrow(),
+            "real Git project setup should complete"
+        );
+        let repository = headless.update(|cx| {
+            project.read_with(cx, |project, cx| {
+                project
+                    .active_repository(cx)
+                    .expect("real Git repository should be active")
+            })
+        });
+
+        let review_slot = Rc::new(RefCell::new(None));
+        headless
+            .update_window(window_handle, |_, window, cx| {
+                let task = workspace.update(cx, |workspace, cx| {
+                    SmartReview::open_stack_at_revision(
+                        repository.clone(),
+                        fixture.metadata_ref.clone(),
+                        workspace.weak_handle(),
+                        window,
+                        cx,
+                    )
+                });
+                let review_slot = review_slot.clone();
+                cx.spawn(async move |_cx| {
+                    let result = task.await.map_err(|error| format!("{error:#}"));
+                    *review_slot.borrow_mut() = Some(result);
+                })
+                .detach();
+            })
+            .expect("open sidecar Smart Review update");
+        for _ in 0..500 {
+            headless.run_until_parked();
+            if review_slot.borrow().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let review_result = review_slot.borrow();
+        let review = review_result
+            .as_ref()
+            .expect("sidecar Smart Review should open headlessly")
+            .as_ref()
+            .unwrap_or_else(|error| panic!("sidecar Smart Review failed: {error}"))
+            .clone();
+        assert!(headless.update(|cx| {
+            workspace
+                .read(cx)
+                .active_item_as::<SmartReview>(cx)
+                .is_some_and(|active| active == review)
+        }));
+
+        headless
+            .update_window(window_handle, |_, window, cx| {
+                review.update(cx, |review, cx| {
+                    review
+                        .switch_mode(SmartReviewMode::Tour, window, cx)
+                        .expect("switch to tour");
+                    review
+                        .select_tour_step(2, window, cx)
+                        .expect("select the second PR citation");
+                });
+            })
+            .expect("set tour state");
+        headless.run_until_parked();
+
+        let (label, groups, title, note, editor_text) = headless.update(|cx| {
+            review.read_with(cx, |review, cx| {
+                let tour = review.tour.as_ref().expect("tour view");
+                let step = tour.step(review.tour_step_index).expect("selected step");
+                let editor = review
+                    .file_editors
+                    .get(&tour_file_node_id(
+                        "second",
+                        "p2",
+                        "crates/replay/transport.rs",
+                    ))
+                    .expect("selected citation editor");
+                let rhs_editor = editor.editor.read(cx).rhs_editor();
+                let multibuffer = rhs_editor.read(cx).buffer().read(cx);
+                let buffer = multibuffer
+                    .all_buffers()
+                    .into_iter()
+                    .next()
+                    .expect("file editor has a buffer");
+                (
+                    review.provenance_label(),
+                    tour.steps
+                        .iter()
+                        .map(|step| step.group.clone())
+                        .collect::<Vec<_>>(),
+                    step.title.clone(),
+                    step.citations[0].note.clone(),
+                    buffer.read(cx).snapshot().text(),
+                )
+            })
+        });
+
+        assert!(label.contains(stack_review::OVERVIEWS_DIRECTORY), "{label}");
+        assert!(label.contains(&fixture.metadata_ref), "{label}");
+        assert!(label.contains(short_sha(&fixture.metadata_sha)), "{label}");
+        assert!(!label.contains("fixture"), "{label}");
+        assert_eq!(groups, vec!["Overview", "PR #900", "PR #101", "Wrap-up"]);
+        assert_eq!(title, "Jitter refines the backoff");
+        assert_eq!(note, "Compare the same path in the second PR.");
+        assert!(editor_text.contains("jitter: Duration"), "{editor_text}");
+        assert!(!editor_text.contains("dirty worktree"), "{editor_text}");
+        println!("sidecar provenance: {label}");
+        println!("sidecar metadata ref: {}", fixture.metadata_ref);
+        println!("sidecar metadata sha: {}", fixture.metadata_sha);
+
+        capture_and_assert_smart_review(
+            &mut headless,
+            window_handle,
+            Path::new("/workspace/opendesign-review/sidecar-smart-review-gpui.png"),
         );
     }
 }
