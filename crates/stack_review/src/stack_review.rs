@@ -6,9 +6,10 @@
 //! carries the shared stack metadata and one pull request; each tour document
 //! carries the shared stack metadata and its steps. The review layer discovers
 //! the documents at one metadata ref, checks shared metadata consistency, and
-//! concatenates tour steps in the reconstructed base-most chain order. The
-//! payloads carry prose and identity only. Diffs, stats, language server data,
-//! and diagnostics come from git and the editor at review time.
+//! concatenates tour steps in the reconstructed base-most chain order. A present
+//! tour document must contain at least one step; empty `steps` arrays are
+//! invalid. The payloads carry prose and identity only. Diffs, stats, language
+//! server data, and diagnostics come from git and the editor at review time.
 //!
 //! [`StackReview`] and [`StackTour`] also describe whole-stack payloads. The
 //! per-PR documents are assembled into those validated values before use.
@@ -257,7 +258,7 @@ pub enum FileStatus {
     Deleted,
 }
 
-/// The contents of `stack.review.json`.
+/// The contents of a whole-stack review document.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", try_from = "StackReviewWire")]
 pub struct StackReview {
@@ -345,7 +346,7 @@ pub struct FileChange {
     pub overview: String,
 }
 
-/// One step in `stack.tour.json`.
+/// One step in a per-PR tour document.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TourStep {
@@ -398,7 +399,7 @@ pub struct TourQuestion {
     pub source: String,
 }
 
-/// The contents of `stack.tour.json`.
+/// The contents of a whole-stack tour document.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", try_from = "StackTourWire")]
 pub struct StackTour {
