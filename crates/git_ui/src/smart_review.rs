@@ -426,14 +426,14 @@ pub struct SmartReview {
 impl SmartReview {
     pub(crate) fn register(workspace: &mut Workspace) {
         workspace.register_action(|workspace, _: &DeploySmartReview, window, cx| {
-            Self::deploy_from_active_repository(workspace, window, cx);
+            Self::deploy_from_single_local_repository(workspace, window, cx);
         });
         workspace.register_action(|workspace, _: &DeploySmartReviewFixture, window, cx| {
             Self::deploy_fixture(workspace, window, cx);
         });
     }
 
-    fn deploy_from_active_repository(
+    fn deploy_from_single_local_repository(
         workspace: &mut Workspace,
         window: &mut Window,
         cx: &mut Context<Workspace>,
@@ -474,9 +474,7 @@ impl SmartReview {
             .branch
             .context("Smart Review requires a checked-out branch; HEAD is detached")?;
         let metadata_ref = branch.ref_name.to_string();
-        if metadata_ref.is_empty() {
-            bail!("Smart Review requires a checked-out branch with a ref name");
-        }
+        full_branch_name(&metadata_ref)?;
         Ok((repository, metadata_ref))
     }
 
@@ -576,8 +574,9 @@ impl SmartReview {
     /// Every tour document must belong to a chain PR. The shared stack metadata
     /// and schema version must agree across documents,
     /// and the PR chain reconstructed from `baseRef`/`headRef` must connect the
-    /// stack base to `stack.headRef`. `metadata_ref` must name that branch,
-    /// either by short name or as `refs/heads/<name>`.
+    /// stack base to `stack.headRef`. `metadata_ref` must be the unambiguous
+    /// full branch ref `refs/heads/<name>`; short branch names, tags, and raw
+    /// commit SHAs are rejected.
     ///
     /// The metadata commit may sit above the reviewed commits. Metadata and code
     /// are read from that ref and the exact PR commits, so dirty worktree
@@ -836,9 +835,7 @@ impl SmartReview {
         metadata_ref: &str,
         cx: &mut AsyncWindowContext,
     ) -> Result<LoadedSidecars> {
-        if metadata_ref.trim().is_empty() {
-            bail!("Smart Review requires an explicit metadata ref");
-        }
+        let metadata_branch = full_branch_name(metadata_ref)?;
 
         let metadata = repository
             .update(cx, |repository, _| repository.show(metadata_ref.to_owned()))
@@ -938,7 +935,7 @@ impl SmartReview {
         }
 
         let stack = common_stack.context("Smart Review found no stack metadata")?;
-        if !refs_correspond(metadata_ref, &stack.head_ref) {
+        if metadata_branch != stack.head_ref {
             bail!(
                 "Smart Review metadata ref `{metadata_ref}` does not match stack.headRef `{}`",
                 stack.head_ref
@@ -3355,6 +3352,21 @@ fn short_sha(sha: &str) -> &str {
     sha.get(..git::SHORT_SHA_LENGTH).unwrap_or(sha)
 }
 
+fn full_branch_name(reference: &str) -> Result<&str> {
+    let branch = reference.strip_prefix("refs/heads/").with_context(|| {
+        format!(
+            "Smart Review metadata ref `{reference}` must be a full branch ref such as `refs/heads/<branch>`"
+        )
+    })?;
+    if branch.is_empty() {
+        bail!("Smart Review metadata ref `{reference}` does not name a branch");
+    }
+    if reference.trim() != reference {
+        bail!("Smart Review metadata ref `{reference}` has surrounding whitespace");
+    }
+    Ok(branch)
+}
+
 fn refs_correspond(left: &str, right: &str) -> bool {
     fn normalize(reference: &str) -> &str {
         reference.strip_prefix("refs/heads/").unwrap_or(reference)
@@ -3902,7 +3914,7 @@ mod tests {
         git(&root, &["add", "-A"]);
         git(&root, &["commit", "-m", "metadata"]);
         let metadata_sha = git(&root, &["rev-parse", "HEAD"]);
-        let metadata_ref = git(&root, &["branch", "--show-current"]);
+        let metadata_ref = format!("refs/heads/{}", git(&root, &["branch", "--show-current"]));
 
         write_worktree_file(&root, "crates/replay/transport.rs", "dirty worktree\n");
         write_worktree_file(&root, "untracked.txt", "not part of the review\n");
@@ -5972,7 +5984,7 @@ mod tests {
         pull_request.head_ref = "review/stack".into();
         write_tree_document(&root, &sidecar_stack(), &pull_request);
         commit_all(&root, "metadata");
-        let metadata_ref = git(&root, &["branch", "--show-current"]);
+        let metadata_ref = format!("refs/heads/{}", git(&root, &["branch", "--show-current"]));
 
         assert_sidecar_open_fails_at(cx, &root, &metadata_ref).await;
     }
@@ -6045,6 +6057,13 @@ mod tests {
             stack_review::FileStatus::Added,
             "Metadata must never render as a code file.",
         ));
+        let first = with_dir_overviews(
+            first,
+            &[
+                (".zed", "Zed settings and review metadata."),
+                (".zed/overviews", "Smart Review documents for this stack."),
+            ],
+        );
         write_tree_document(&fixture.root, &sidecar_stack(), &first);
         commit_all(&fixture.root, "metadata path listed as code");
         assert_sidecar_open_fails(cx, &fixture).await;
@@ -6115,8 +6134,13 @@ mod tests {
         let fixture = build_sidecar_fixture(true);
         let (repository, workspace, window) = real_workspace(cx, &fixture.root).await;
         let mut cx = VisualTestContext::from_window(window, cx);
-        let missing =
-            open_sidecars_in(&mut cx, &repository, &workspace, "missing-metadata-ref").await;
+        let missing = open_sidecars_in(
+            &mut cx,
+            &repository,
+            &workspace,
+            "refs/heads/missing-metadata-ref",
+        )
+        .await;
         assert!(missing.is_err(), "an unknown metadata ref must fail");
         assert_eq!(smart_review_tab_count(&workspace, &mut cx), 0);
 
@@ -6129,6 +6153,39 @@ mod tests {
             open_sidecars_in(&mut cx, &repository, &workspace, &fixture.metadata_ref).await;
         assert!(wrong_tip.is_err(), "metadata ref must match stack.headRef");
         assert_eq!(smart_review_tab_count(&workspace, &mut cx), 0);
+    }
+
+    #[gpui::test]
+    async fn test_sidecar_review_rejects_ambiguous_metadata_refs(cx: &mut TestAppContext) {
+        init_test(cx, DiffViewStyle::Unified);
+        cx.executor().allow_parking();
+
+        let fixture = build_sidecar_fixture(true);
+        git(&fixture.root, &["tag", "review/stack", "HEAD~1"]);
+        let (repository, workspace, window) = real_workspace(cx, &fixture.root).await;
+        let mut visual = VisualTestContext::from_window(window, cx);
+        let short_branch = fixture
+            .metadata_ref
+            .strip_prefix("refs/heads/")
+            .expect("fixture metadata ref is a full branch ref");
+        for reference in [
+            short_branch,
+            "refs/tags/review/stack",
+            fixture.metadata_sha.as_str(),
+        ] {
+            let result = open_sidecars_in(&mut visual, &repository, &workspace, reference).await;
+            assert!(result.is_err(), "`{reference}` must not be accepted");
+            assert_eq!(smart_review_tab_count(&workspace, &mut visual), 0);
+        }
+
+        let review = open_sidecars_in(&mut visual, &repository, &workspace, &fixture.metadata_ref)
+            .await
+            .expect("the full branch ref should still open");
+        assert_eq!(
+            review.read_with(&mut visual, |review, _| review.pull_requests.len()),
+            2
+        );
+        assert_eq!(smart_review_tab_count(&workspace, &mut visual), 1);
     }
 
     #[gpui::test]
@@ -6146,7 +6203,7 @@ mod tests {
             multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
         let mut visual = VisualTestContext::from_window(window, cx);
         workspace.update_in(&mut visual, |workspace, window, cx| {
-            SmartReview::deploy_from_active_repository(workspace, window, cx);
+            SmartReview::deploy_from_single_local_repository(workspace, window, cx);
         });
         visual.run_until_parked();
         assert!(
@@ -6163,7 +6220,7 @@ mod tests {
         let (_repository, workspace, window) = real_workspace(cx, &root).await;
         let mut visual = VisualTestContext::from_window(window, cx);
         workspace.update_in(&mut visual, |workspace, window, cx| {
-            SmartReview::deploy_from_active_repository(workspace, window, cx);
+            SmartReview::deploy_from_single_local_repository(workspace, window, cx);
         });
         visual.run_until_parked();
         assert!(
@@ -6211,6 +6268,72 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_deploy_smart_review_action_opens_sidecar_review(cx: &mut TestAppContext) {
+        init_test(cx, DiffViewStyle::Unified);
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            cx.observe_new(|workspace: &mut Workspace, _, _| {
+                SmartReview::register(workspace);
+            })
+            .detach();
+        });
+
+        let fixture = build_sidecar_fixture(true);
+        let (repository, workspace, window) = real_workspace(cx, &fixture.root).await;
+        let mut visual = VisualTestContext::from_window(window, cx);
+        workspace.update_in(&mut visual, |workspace, window, cx| {
+            window.focus(&workspace.focus_handle(cx), cx);
+        });
+        visual.dispatch_action(DeploySmartReview);
+        for _ in 0..100 {
+            visual.run_until_parked();
+            if smart_review_tab_count(&workspace, &mut visual) == 1 {
+                break;
+            }
+            cx.background_executor
+                .timer(std::time::Duration::from_millis(20))
+                .await;
+        }
+
+        assert_eq!(smart_review_tab_count(&workspace, &mut visual), 1);
+        let review = workspace
+            .read_with(&mut visual, |workspace, cx| {
+                workspace.items_of_type::<SmartReview>(cx).next()
+            })
+            .expect("the DeploySmartReview action should open a sidecar review");
+        assert_eq!(
+            review.read_with(&mut visual, |review, _| {
+                (
+                    review.provenance_label(),
+                    review
+                        .pull_requests
+                        .iter()
+                        .map(|pull_request| pull_request.number)
+                        .collect::<Vec<_>>(),
+                )
+            }),
+            (
+                format!(
+                    "Sidecar .zed/overviews @ {} ({}) · base {} → reviewed {} · 2 PRs",
+                    fixture.metadata_ref,
+                    short_sha(&fixture.metadata_sha),
+                    short_sha(&fixture.base_sha),
+                    short_sha(&fixture.second_sha),
+                ),
+                vec![900, 101],
+            )
+        );
+        assert_eq!(repository.entity_id(), {
+            workspace
+                .read_with(&mut visual, |workspace, cx| {
+                    workspace.project().read(cx).active_repository(cx)
+                })
+                .expect("the fixture repository stays active")
+                .entity_id()
+        });
+    }
+
+    #[gpui::test]
     async fn test_deploy_smart_review_rejects_multiple_repositories(cx: &mut TestAppContext) {
         init_test(cx, DiffViewStyle::Unified);
         cx.executor().allow_parking();
@@ -6252,7 +6375,7 @@ mod tests {
             multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
         let mut visual = VisualTestContext::from_window(window, cx);
         workspace.update_in(&mut visual, |workspace, window, cx| {
-            SmartReview::deploy_from_active_repository(workspace, window, cx);
+            SmartReview::deploy_from_single_local_repository(workspace, window, cx);
         });
         visual.run_until_parked();
         assert!(
