@@ -1684,6 +1684,13 @@
     },
   },
   {
+    "context": "SmartReviewTour && !Editor",
+    "bindings": {
+      "left": "smart_review::PreviousTourStep",
+      "right": "smart_review::NextTourStep",
+    },
+  },
+  {
     "context": "SkillCreator",
     "bindings": {
       "ctrl-w": "workspace::CloseWindow",

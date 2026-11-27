@@ -11,9 +11,9 @@ use git::{
     status::{DiffTreeType, TreeDiffStatus},
 };
 use gpui::{
-    AnyElement, App, AppContext as _, AsyncApp, AsyncWindowContext, Context, Entity, EventEmitter,
-    FocusHandle, Focusable, IntoElement, Render, SharedString, Subscription, Task, WeakEntity,
-    Window, actions, div, px,
+    AnyElement, App, AppContext as _, AsyncApp, AsyncWindowContext, Context, DefiniteLength,
+    Entity, EventEmitter, FocusHandle, Focusable, IntoElement, Render, ScrollHandle, SharedString,
+    Subscription, Task, WeakEntity, Window, actions, div, point, px,
 };
 use language::{Buffer, Capability, OffsetRangeExt as _, Point};
 use multi_buffer::PathKey;
@@ -21,7 +21,7 @@ use project::{Project, git_store::Repository};
 use settings::Settings;
 use stack_review::{
     DirectoryEntry, FileStatus as StackFileStatus, PullRequest as StackPullRequest,
-    SmartReview as StackReviewModel,
+    SmartReview as StackReviewModel, StackTour, TourStep as StackTourStep,
 };
 use std::{
     any::{Any, TypeId},
@@ -30,14 +30,30 @@ use std::{
     path::Path,
     sync::Arc,
 };
-use ui::{DiffStat, prelude::*};
+use ui::{DiffStat, TintColor, prelude::*};
 use util::{ResultExt as _, paths::PathStyle, rel_path::RelPath};
 use workspace::{
     Item, ItemHandle as _, ItemNavHistory, ToolbarItemLocation, Workspace, item::ItemEvent,
     notifications::NotifyTaskExt, searchable::SearchableItemHandle,
 };
 
-actions!(smart_review, [DeploySmartReviewFixture]);
+actions!(
+    smart_review,
+    [
+        /// Deploys the in-memory Smart Review fixture.
+        DeploySmartReviewFixture,
+        /// Switches Smart Review to the tree reading.
+        ShowTree,
+        /// Switches Smart Review to the tour reading.
+        ShowTour,
+        /// Selects the previous tour step.
+        PreviousTourStep,
+        /// Selects the next tour step.
+        NextTourStep,
+        /// Leaves the tour and opens the stack in the tree reading.
+        OpenTourInTree,
+    ]
+);
 
 /// Expanded file cards create one editor each. The cap keeps an expanded stack
 /// from holding an editor for every file until viewport virtualization exists.
@@ -118,6 +134,11 @@ enum SmartReviewNodeId {
         pull_request_id: String,
         path: String,
     },
+    TourFile {
+        step_id: String,
+        pull_request_id: String,
+        path: String,
+    },
 }
 
 impl SmartReviewNodeId {
@@ -139,9 +160,35 @@ impl SmartReviewNodeId {
         }
     }
 
+    fn tour_file(step_id: &str, pull_request_id: &str, path: &str) -> Self {
+        Self::TourFile {
+            step_id: step_id.to_owned(),
+            pull_request_id: pull_request_id.to_owned(),
+            path: path.to_owned(),
+        }
+    }
+
     fn element_id(&self) -> String {
         format!("{self:?}")
     }
+
+    fn is_tour_file(&self) -> bool {
+        matches!(self, Self::TourFile { .. })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SmartReviewMode {
+    #[default]
+    Tree,
+    Tour,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SmartReviewTourNext {
+    NextStep,
+    OpenTree,
+    None,
 }
 
 struct LoadedFile {
@@ -205,6 +252,56 @@ struct SmartReviewPullRequestView {
     tally: SmartReviewTally,
 }
 
+#[derive(Clone, Debug, Default)]
+struct SmartReviewTourView {
+    steps: Vec<SmartReviewTourStepView>,
+}
+
+impl SmartReviewTourView {
+    fn step(&self, index: usize) -> Option<&SmartReviewTourStepView> {
+        self.steps.get(index)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.steps.is_empty()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SmartReviewTourStepView {
+    id: String,
+    group: String,
+    label: String,
+    title: String,
+    minutes: u32,
+    pull_request: Option<SmartReviewTourPullRequestView>,
+    prose: Vec<String>,
+    look_for: Vec<String>,
+    citations: Vec<SmartReviewTourCitationView>,
+    questions: Vec<SmartReviewTourQuestionView>,
+}
+
+#[derive(Clone, Debug)]
+struct SmartReviewTourPullRequestView {
+    number: u64,
+}
+
+#[derive(Clone, Debug)]
+struct SmartReviewTourCitationView {
+    pull_request_id: String,
+    path: String,
+    note: String,
+    status: SmartReviewFileStatus,
+    additions: u32,
+    deletions: u32,
+}
+
+#[derive(Clone, Debug)]
+struct SmartReviewTourQuestionView {
+    question: String,
+    source: String,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct SmartReviewTally {
     added: usize,
@@ -258,6 +355,10 @@ fn file_node_id(id: &str, path: &str) -> SmartReviewNodeId {
     SmartReviewNodeId::file(id, path)
 }
 
+fn tour_file_node_id(step_id: &str, pull_request_id: &str, path: &str) -> SmartReviewNodeId {
+    SmartReviewNodeId::tour_file(step_id, pull_request_id, path)
+}
+
 /// Read-only stacked review tree. Every PR, directory, and file card keeps the
 /// same header -> overview -> contents shape; folding hides children or the
 /// diff but never the overview.
@@ -272,11 +373,18 @@ pub struct SmartReview {
     pull_requests: Vec<SmartReviewPullRequestView>,
     loaded_files: StdHashMap<SmartReviewNodeId, LoadedFile>,
     expanded_nodes: HashSet<SmartReviewNodeId>,
+    tour: Option<SmartReviewTourView>,
+    mode: SmartReviewMode,
+    tour_step_index: usize,
+    visited_tour_steps: HashSet<String>,
+    tour_expanded_files: HashSet<SmartReviewNodeId>,
     file_editors: HashMap<SmartReviewNodeId, SmartReviewFileEditor>,
     context_lines: u32,
     project: Entity<Project>,
     workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
+    tree_scroll_handle: ScrollHandle,
+    tour_scroll_handle: ScrollHandle,
 }
 
 impl SmartReview {
@@ -316,6 +424,7 @@ impl SmartReview {
                 provenance,
                 loaded,
                 true,
+                None,
                 project,
                 workspace,
                 context_lines,
@@ -390,12 +499,18 @@ impl SmartReview {
             )
             .await?;
             let provenance = Self::git_provenance(&loaded);
+            let tour = if pull_request_id.is_none() {
+                Some(build_tour_view(review.tour(), &loaded)?)
+            } else {
+                None
+            };
             Self::open_loaded(
                 stack.number,
                 stack.remote,
                 provenance,
                 loaded,
                 expand_files,
+                tour,
                 project,
                 workspace,
                 context_lines,
@@ -411,6 +526,7 @@ impl SmartReview {
         provenance: SmartReviewProvenance,
         loaded: Vec<LoadedPullRequest>,
         expand_files: bool,
+        tour: Option<SmartReviewTourView>,
         project: Entity<Project>,
         workspace: WeakEntity<Workspace>,
         context_lines: u32,
@@ -438,6 +554,7 @@ impl SmartReview {
                         project,
                         workspace_weak,
                         expand_files,
+                        tour,
                         cx,
                     )
                 });
@@ -462,6 +579,7 @@ impl SmartReview {
         project: Entity<Project>,
         workspace: WeakEntity<Workspace>,
         expand_files: bool,
+        tour: Option<SmartReviewTourView>,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut expanded_nodes = HashSet::default();
@@ -483,11 +601,18 @@ impl SmartReview {
             pull_requests,
             loaded_files,
             expanded_nodes,
+            tour,
+            mode: SmartReviewMode::Tree,
+            tour_step_index: 0,
+            visited_tour_steps: HashSet::default(),
+            tour_expanded_files: HashSet::default(),
             file_editors: HashMap::default(),
             context_lines,
             project,
             workspace,
             focus_handle: cx.focus_handle(),
+            tree_scroll_handle: ScrollHandle::new(),
+            tour_scroll_handle: ScrollHandle::new(),
         }
     }
 
@@ -875,6 +1000,38 @@ impl SmartReview {
         ids
     }
 
+    fn visible_tour_file_ids(&self) -> Vec<SmartReviewNodeId> {
+        let Some(step) = self.current_tour_step() else {
+            return Vec::new();
+        };
+        step.citations
+            .iter()
+            .filter_map(|citation| {
+                let id = tour_file_node_id(&step.id, &citation.pull_request_id, &citation.path);
+                self.tour_expanded_files.contains(&id).then_some(id)
+            })
+            .collect()
+    }
+
+    fn desired_file_editor_ids(&self) -> Vec<SmartReviewNodeId> {
+        match self.mode {
+            SmartReviewMode::Tree => self.visible_expanded_file_ids(),
+            SmartReviewMode::Tour => self.visible_tour_file_ids(),
+        }
+    }
+
+    fn loaded_file_for(&self, id: &SmartReviewNodeId) -> Option<&LoadedFile> {
+        match id {
+            SmartReviewNodeId::File { .. } => self.loaded_files.get(id),
+            SmartReviewNodeId::TourFile {
+                pull_request_id,
+                path,
+                ..
+            } => self.loaded_files.get(&file_node_id(pull_request_id, path)),
+            SmartReviewNodeId::PullRequest(_) | SmartReviewNodeId::Directory { .. } => None,
+        }
+    }
+
     fn collect_visible_expanded_files(
         &self,
         pull_request: &SmartReviewPullRequestView,
@@ -905,7 +1062,7 @@ impl SmartReview {
     }
 
     fn sync_file_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
-        let desired = self.visible_expanded_file_ids();
+        let desired = self.desired_file_editor_ids();
         let desired_set = desired.iter().cloned().collect::<HashSet<_>>();
         let editors_before = self.file_editors.len();
         self.file_editors.retain(|id, _| desired_set.contains(id));
@@ -926,8 +1083,7 @@ impl SmartReview {
                 break;
             }
             let loaded = self
-                .loaded_files
-                .get(&id)
+                .loaded_file_for(&id)
                 .with_context(|| format!("Smart Review has no loaded content for {id:?}"))?;
             created.push((id, self.create_file_editor(loaded, window, cx)?));
         }
@@ -1022,7 +1178,14 @@ impl SmartReview {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let changed = if open {
+        let is_tour_file = id.is_tour_file();
+        let changed = if is_tour_file {
+            if open {
+                self.tour_expanded_files.insert(id.clone())
+            } else {
+                self.tour_expanded_files.remove(&id)
+            }
+        } else if open {
             self.expanded_nodes.insert(id.clone())
         } else {
             self.expanded_nodes.remove(&id)
@@ -1032,7 +1195,13 @@ impl SmartReview {
         }
 
         if let Err(error) = self.sync_file_editors(window, cx) {
-            if open {
+            if is_tour_file {
+                if open {
+                    self.tour_expanded_files.remove(&id);
+                } else {
+                    self.tour_expanded_files.insert(id);
+                }
+            } else if open {
                 self.expanded_nodes.remove(&id);
             } else {
                 self.expanded_nodes.insert(id);
@@ -1049,7 +1218,7 @@ impl SmartReview {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let open = !self.expanded_nodes.contains(&id);
+        let open = !self.is_expanded(&id);
         self.set_node_open(id, open, window, cx)
     }
 
@@ -1086,11 +1255,130 @@ impl SmartReview {
     }
 
     fn is_expanded(&self, id: &SmartReviewNodeId) -> bool {
-        self.expanded_nodes.contains(id)
+        if id.is_tour_file() {
+            self.tour_expanded_files.contains(id)
+        } else {
+            self.expanded_nodes.contains(id)
+        }
     }
 
     fn file_editor_is_limited(&self, id: &SmartReviewNodeId) -> bool {
-        self.expanded_nodes.contains(id) && !self.file_editors.contains_key(id)
+        self.is_expanded(id) && !self.file_editors.contains_key(id)
+    }
+
+    #[cfg(test)]
+    fn tour_file_editor(
+        &self,
+        step_id: &str,
+        pull_request_id: &str,
+        path: &str,
+    ) -> Option<&Entity<SplittableEditor>> {
+        self.file_editors
+            .get(&tour_file_node_id(step_id, pull_request_id, path))
+            .map(|editor| &editor.editor)
+    }
+
+    fn current_tour_step(&self) -> Option<&SmartReviewTourStepView> {
+        self.tour.as_ref()?.step(self.tour_step_index)
+    }
+
+    fn tour_next_action(&self) -> SmartReviewTourNext {
+        let Some(tour) = self.tour.as_ref() else {
+            return SmartReviewTourNext::None;
+        };
+        if tour.is_empty() {
+            return SmartReviewTourNext::None;
+        }
+        if self.tour_step_index + 1 < tour.steps.len() {
+            SmartReviewTourNext::NextStep
+        } else {
+            SmartReviewTourNext::OpenTree
+        }
+    }
+
+    fn switch_mode(
+        &mut self,
+        mode: SmartReviewMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if mode == SmartReviewMode::Tour && self.tour.is_none() {
+            return Ok(());
+        }
+        if self.mode == mode {
+            return Ok(());
+        }
+
+        self.mode = mode;
+        self.tree_scroll_handle.set_offset(point(px(0.), px(0.)));
+        self.tour_scroll_handle.set_offset(point(px(0.), px(0.)));
+        if mode == SmartReviewMode::Tour {
+            self.visit_current_tour_step();
+        }
+        self.sync_file_editors(window, cx)?;
+        cx.notify();
+        Ok(())
+    }
+
+    fn select_tour_step(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let Some(tour) = self.tour.as_ref() else {
+            return Ok(());
+        };
+        if tour.is_empty() {
+            return Ok(());
+        }
+        let index = index.min(tour.steps.len() - 1);
+        if index == self.tour_step_index {
+            return Ok(());
+        }
+
+        self.tour_step_index = index;
+        self.tour_scroll_handle.set_offset(point(px(0.), px(0.)));
+        self.visit_current_tour_step();
+        self.sync_file_editors(window, cx)?;
+        cx.notify();
+        Ok(())
+    }
+
+    fn previous_tour_step(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        if self.mode != SmartReviewMode::Tour {
+            return Ok(());
+        }
+        self.select_tour_step(self.tour_step_index.saturating_sub(1), window, cx)
+    }
+
+    fn next_tour_step(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        if self.mode != SmartReviewMode::Tour {
+            return Ok(());
+        }
+        if self.tour_next_action() != SmartReviewTourNext::NextStep {
+            return Ok(());
+        }
+        self.select_tour_step(self.tour_step_index + 1, window, cx)
+    }
+
+    fn visit_current_tour_step(&mut self) {
+        let Some(step) = self.current_tour_step() else {
+            return;
+        };
+        let step_id = step.id.clone();
+        let files = step
+            .citations
+            .iter()
+            .map(|citation| (citation.pull_request_id.clone(), citation.path.clone()))
+            .collect::<Vec<_>>();
+        if !self.visited_tour_steps.insert(step_id.clone()) {
+            return;
+        }
+        for (pull_request_id, path) in files {
+            self.tour_expanded_files
+                .insert(tour_file_node_id(&step_id, &pull_request_id, &path));
+        }
     }
 
     fn totals(&self) -> (usize, u32, u32) {
@@ -1529,6 +1817,93 @@ fn expand_directory_nodes(
     }
 }
 
+fn build_tour_view(tour: &StackTour, loaded: &[LoadedPullRequest]) -> Result<SmartReviewTourView> {
+    let pull_requests = loaded
+        .iter()
+        .map(|pull_request| (pull_request.id.as_str(), &pull_request.view))
+        .collect::<HashMap<_, _>>();
+
+    let steps = tour
+        .steps()
+        .iter()
+        .map(|step| build_tour_step(step, &pull_requests))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(SmartReviewTourView { steps })
+}
+
+fn build_tour_step(
+    step: &StackTourStep,
+    pull_requests: &HashMap<&str, &SmartReviewPullRequestView>,
+) -> Result<SmartReviewTourStepView> {
+    let pull_request =
+        match &step.pr {
+            Some(pull_request_id) => {
+                let pull_request = pull_requests.get(pull_request_id.as_str()).with_context(|| {
+                format!(
+                    "Smart Review tour step `{}` references unloaded PR `{pull_request_id}`",
+                    step.id
+                )
+            })?;
+                Some(SmartReviewTourPullRequestView {
+                    number: pull_request.number,
+                })
+            }
+            None => None,
+        };
+
+    let citations = step
+        .files
+        .iter()
+        .map(|citation| {
+            let pull_request = pull_requests.get(citation.pr.as_str()).with_context(|| {
+                format!(
+                    "Smart Review tour step `{}` cites unloaded PR `{}`",
+                    step.id, citation.pr
+                )
+            })?;
+            let file = pull_request
+                .files
+                .iter()
+                .find(|file| file.path == citation.path.as_str())
+                .with_context(|| {
+                    format!(
+                        "Smart Review tour step `{}` cites unloaded path `{}`",
+                        step.id,
+                        citation.path.as_str()
+                    )
+                })?;
+            Ok(SmartReviewTourCitationView {
+                pull_request_id: citation.pr.clone(),
+                path: citation.path.as_str().to_owned(),
+                note: citation.note.clone(),
+                status: file.status,
+                additions: file.additions,
+                deletions: file.deletions,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    Ok(SmartReviewTourStepView {
+        id: step.id.clone(),
+        group: step.group.clone(),
+        label: step.label.clone(),
+        title: step.title.clone(),
+        minutes: step.minutes,
+        pull_request,
+        prose: step.prose.clone(),
+        look_for: step.look_for.clone(),
+        citations,
+        questions: step
+            .questions
+            .iter()
+            .map(|question| SmartReviewTourQuestionView {
+                question: question.question.clone(),
+                source: question.source.clone(),
+            })
+            .collect(),
+    })
+}
+
 fn build_pull_request_view(
     pull_request: &StackPullRequest,
     loaded: &[LoadedFile],
@@ -1937,6 +2312,46 @@ impl Item for SmartReview {
 
 impl Render for SmartReview {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let key_context = match self.mode {
+            SmartReviewMode::Tree => "SmartReviewTree",
+            SmartReviewMode::Tour => "SmartReviewTour",
+        };
+        let body = match self.mode {
+            SmartReviewMode::Tree => self.render_tree_body(cx),
+            SmartReviewMode::Tour => self.render_tour_body(cx),
+        };
+
+        v_flex()
+            .id("smart-review")
+            .key_context(key_context)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &ShowTree, window, cx| {
+                this.switch_mode(SmartReviewMode::Tree, window, cx)
+                    .log_err();
+            }))
+            .on_action(cx.listener(|this, _: &ShowTour, window, cx| {
+                this.switch_mode(SmartReviewMode::Tour, window, cx)
+                    .log_err();
+            }))
+            .on_action(cx.listener(|this, _: &PreviousTourStep, window, cx| {
+                this.previous_tour_step(window, cx).log_err();
+            }))
+            .on_action(cx.listener(|this, _: &NextTourStep, window, cx| {
+                this.next_tour_step(window, cx).log_err();
+            }))
+            .on_action(cx.listener(|this, _: &OpenTourInTree, window, cx| {
+                this.switch_mode(SmartReviewMode::Tree, window, cx)
+                    .log_err();
+            }))
+            .size_full()
+            .bg(cx.theme().colors().editor_background)
+            .child(self.render_toolbar(cx))
+            .child(body)
+    }
+}
+
+impl SmartReview {
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let (file_count, additions, deletions) = self.totals();
         let collapse_all = self.expanded_nodes.is_empty();
         let toggle_label = if collapse_all {
@@ -1945,6 +2360,77 @@ impl Render for SmartReview {
             "Collapse all"
         };
 
+        let mode_switch = h_flex()
+            .border_1()
+            .border_color(cx.theme().colors().border)
+            .rounded_sm()
+            .overflow_hidden()
+            .child(
+                Button::new("smart-review-tree-mode", "Tree")
+                    .size(ButtonSize::Compact)
+                    .toggle_state(self.mode == SmartReviewMode::Tree)
+                    .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.switch_mode(SmartReviewMode::Tree, window, cx)
+                            .log_err();
+                    })),
+            )
+            .child(
+                Button::new("smart-review-tour-mode", "Tour")
+                    .size(ButtonSize::Compact)
+                    .toggle_state(self.mode == SmartReviewMode::Tour)
+                    .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.switch_mode(SmartReviewMode::Tour, window, cx)
+                            .log_err();
+                    })),
+            );
+
+        v_flex()
+            .flex_none()
+            .px_3()
+            .py_2()
+            .gap_1()
+            .border_b_1()
+            .border_color(cx.theme().colors().border_variant)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .when(self.tour.is_some(), |this| this.child(mode_switch))
+                    .child(
+                        Label::new(format!("Stack #{}", self.stack_number))
+                            .weight(gpui::FontWeight::SEMIBOLD),
+                    )
+                    .child(
+                        Label::new(self.remote.clone())
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Label::new(format!("{file_count} files +{additions} −{deletions}"))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .when(self.mode == SmartReviewMode::Tree, |this| {
+                        this.child(
+                            Button::new("smart-review-toggle-all", toggle_label)
+                                .size(ButtonSize::Compact)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_collapse_all(window, cx).log_err();
+                                })),
+                        )
+                    })
+                    .child(
+                        Label::new(self.provenance_label())
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_tree_body(&self, cx: &mut Context<Self>) -> AnyElement {
         let pull_requests = self
             .pull_requests
             .iter()
@@ -1952,59 +2438,411 @@ impl Render for SmartReview {
             .map(|(index, _)| self.render_pull_request(index, cx))
             .collect::<Vec<_>>();
 
-        v_flex()
-            .size_full()
-            .bg(cx.theme().colors().editor_background)
+        div()
+            .id("smart-review-tree-scroll")
+            .track_scroll(&self.tree_scroll_handle)
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_3()
+            .py_2()
+            .child(v_flex().gap_3().children(pull_requests))
+            .into_any_element()
+    }
+
+    fn render_tour_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(tour) = self.tour.as_ref() else {
+            return self.render_empty_tour(cx);
+        };
+        if tour.is_empty() {
+            return self.render_empty_tour(cx);
+        }
+
+        h_flex()
+            .flex_1()
+            .min_h_0()
+            .child(self.render_tour_rail(tour, cx))
             .child(
                 v_flex()
-                    .flex_none()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.render_tour_main(tour, cx))
+                    .child(self.render_tour_nav(tour, cx)),
+            )
+            .into_any_element()
+    }
+
+    fn render_empty_tour(&self, cx: &mut Context<Self>) -> AnyElement {
+        v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .child(Label::new("No tour steps for this stack.").size(LabelSize::Large))
+            .child(
+                Label::new("Open the stack in Tree view to review the diffs.")
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(
+                Button::new("smart-review-empty-tour-tree", "Open stack in Tree view")
+                    .size(ButtonSize::Compact)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.switch_mode(SmartReviewMode::Tree, window, cx)
+                            .log_err();
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_tour_rail(&self, tour: &SmartReviewTourView, cx: &mut Context<Self>) -> AnyElement {
+        let mut steps = Vec::new();
+        let mut current_group: Option<&str> = None;
+        for (index, step) in tour.steps.iter().enumerate() {
+            if current_group != Some(step.group.as_str()) {
+                current_group = Some(step.group.as_str());
+                steps.push(
+                    div()
+                        .px_3()
+                        .pt_3()
+                        .pb_1()
+                        .child(
+                            Label::new(step.group.clone())
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted),
+                        )
+                        .into_any_element(),
+                );
+            }
+
+            let selected = index == self.tour_step_index;
+            steps.push(
+                v_flex()
+                    .id(format!("smart-review-tour-step-{index}"))
+                    .gap_1()
                     .px_3()
                     .py_2()
-                    .gap_1()
+                    .cursor_pointer()
+                    .when(selected, |this| {
+                        this.bg(cx.theme().colors().element_selected)
+                    })
+                    .hover(|this| this.bg(cx.theme().colors().element_hover))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_tour_step(index, window, cx).log_err();
+                    }))
+                    .child(
+                        Label::new(step.label.clone())
+                            .size(LabelSize::Small)
+                            .weight(if selected {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            }),
+                    )
+                    .when(step.minutes > 0, |this| {
+                        this.child(
+                            Label::new(format!("~{} min", step.minutes))
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted),
+                        )
+                    })
+                    .into_any_element(),
+            );
+        }
+
+        let progress = if tour.steps.is_empty() {
+            0.0
+        } else {
+            (self.tour_step_index + 1) as f32 / tour.steps.len() as f32
+        };
+
+        v_flex()
+            .w(px(236.))
+            .h_full()
+            .flex_none()
+            .border_r_1()
+            .border_color(cx.theme().colors().border)
+            .bg(cx.theme().colors().surface_background)
+            .child(
+                h_flex()
+                    .flex_none()
+                    .h(px(31.))
+                    .px_3()
+                    .items_center()
+                    .gap_2()
                     .border_b_1()
                     .border_color(cx.theme().colors().border_variant)
+                    .child(Label::new("Tour").weight(gpui::FontWeight::SEMIBOLD))
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Label::new(format!("Stack #{}", self.stack_number))
-                                    .weight(gpui::FontWeight::SEMIBOLD),
-                            )
-                            .child(
-                                Label::new(self.remote.clone())
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted),
-                            )
-                            .child(div().flex_1())
-                            .child(
-                                Label::new(format!("{file_count} files +{additions} −{deletions}"))
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted),
-                            )
-                            .child(
-                                Button::new("smart-review-toggle-all", toggle_label)
-                                    .size(ButtonSize::Compact)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_collapse_all(window, cx).log_err();
-                                    })),
-                            )
-                            .child(
-                                Label::new(self.provenance_label())
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted),
-                            ),
+                        Label::new(format!("{} steps", tour.steps.len()))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
                     ),
             )
             .child(
                 div()
-                    .id("smart-review-tree-scroll")
+                    .id("smart-review-tour-rail-scroll")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .px_3()
-                    .py_2()
-                    .child(v_flex().gap_3().children(pull_requests)),
+                    .child(v_flex().pb_2().children(steps)),
             )
+            .child(
+                div()
+                    .h(px(3.))
+                    .w_full()
+                    .bg(cx.theme().colors().border)
+                    .child(
+                        div()
+                            .h_full()
+                            .w(DefiniteLength::Fraction(progress))
+                            .bg(cx.theme().colors().text_accent),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_tour_main(&self, tour: &SmartReviewTourView, cx: &mut Context<Self>) -> AnyElement {
+        let Some(step) = tour.step(self.tour_step_index) else {
+            return div().into_any_element();
+        };
+
+        let source = match &step.pull_request {
+            Some(pull_request) => format!("PR #{}", pull_request.number),
+            None => format!("Stack #{}", self.stack_number),
+        };
+        let kicker = if step.minutes > 0 {
+            format!("{source} · ~{} min", step.minutes)
+        } else {
+            source
+        };
+
+        let mut content = v_flex()
+            .w_full()
+            .max_w(px(760.))
+            .px_8()
+            .py_6()
+            .gap_5()
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        Label::new(kicker)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        Label::new(step.title.clone())
+                            .size(LabelSize::Large)
+                            .weight(gpui::FontWeight::SEMIBOLD),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_3()
+                            .children(step.prose.iter().map(|paragraph| {
+                                Label::new(paragraph.clone())
+                                    .render_code_spans()
+                                    .color(Color::Muted)
+                                    .into_any_element()
+                            })),
+                    ),
+            );
+
+        if !step.look_for.is_empty() {
+            content = content.child(
+                v_flex()
+                    .gap_2()
+                    .child(Label::new("Look for").weight(gpui::FontWeight::SEMIBOLD))
+                    .children(step.look_for.iter().map(|item| {
+                        h_flex()
+                            .items_start()
+                            .gap_2()
+                            .child(Label::new("•").color(Color::Muted))
+                            .child(Label::new(item.clone()).flex_1().render_code_spans())
+                            .into_any_element()
+                    })),
+            );
+        }
+
+        if !step.citations.is_empty() {
+            content = content.child(
+                v_flex().gap_2().children(
+                    step.citations
+                        .iter()
+                        .map(|citation| self.render_tour_citation(step, citation, cx)),
+                ),
+            );
+        }
+
+        if !step.questions.is_empty() {
+            content = content.child(
+                v_flex()
+                    .gap_2()
+                    .child(Label::new("Open questions").weight(gpui::FontWeight::SEMIBOLD))
+                    .children(step.questions.iter().map(|question| {
+                        v_flex()
+                            .gap_1()
+                            .child(Label::new(question.question.clone()).render_code_spans())
+                            .child(
+                                Label::new(question.source.clone())
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
+                            )
+                            .into_any_element()
+                    })),
+            );
+        }
+
+        div()
+            .id("smart-review-tour-scroll")
+            .track_scroll(&self.tour_scroll_handle)
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(v_flex().w_full().items_center().child(content))
+            .into_any_element()
+    }
+
+    fn render_tour_citation(
+        &self,
+        step: &SmartReviewTourStepView,
+        citation: &SmartReviewTourCitationView,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = tour_file_node_id(&step.id, &citation.pull_request_id, &citation.path);
+        let open = self.is_expanded(&id);
+        let toggle_id = id.clone();
+
+        let mut card = v_flex()
+            .id(format!("smart-review-tour-file-card-{}", id.element_id()))
+            .border_1()
+            .border_color(cx.theme().colors().border)
+            .rounded_md()
+            .overflow_hidden()
+            .bg(cx.theme().colors().editor_background)
+            .child(
+                h_flex()
+                    .id(format!("smart-review-tour-file-row-{}", id.element_id()))
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.toggle_node(toggle_id.clone(), window, cx).log_err();
+                    }))
+                    .child(
+                        Icon::new(if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size(IconSize::XSmall)
+                        .color(Color::Muted),
+                    )
+                    .child(
+                        Icon::new(IconName::File)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        Label::new(citation.path.clone())
+                            .flex_1()
+                            .truncate()
+                            .size(LabelSize::Small)
+                            .color(status_color(citation.status)),
+                    )
+                    .child(DiffStat::new(
+                        format!("smart-review-tour-file-stat-{}", id.element_id()),
+                        citation.additions as usize,
+                        citation.deletions as usize,
+                    )),
+            )
+            .child(
+                div().px_2().pb_2().child(
+                    Label::new(citation.note.clone())
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .render_code_spans(),
+                ),
+            );
+
+        if open {
+            if let Some(editor) = self.file_editors.get(&id) {
+                card = card.child(
+                    div()
+                        .h(px(FILE_EDITOR_HEIGHT))
+                        .border_t_1()
+                        .border_color(cx.theme().colors().border_variant)
+                        .child(editor.editor.clone()),
+                );
+            } else if self.file_editor_is_limited(&id) {
+                card = card.child(
+                    div().px_2().pb_2().child(
+                        Label::new("Editor limit reached. Fold another file to show this diff.")
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    ),
+                );
+            }
+        }
+
+        card.into_any_element()
+    }
+
+    fn render_tour_nav(&self, tour: &SmartReviewTourView, cx: &mut Context<Self>) -> AnyElement {
+        let total = tour.steps.len();
+        let can_go_previous = self.tour_step_index > 0;
+        let next_action = self.tour_next_action();
+
+        let nav = h_flex()
+            .w_full()
+            .max_w(px(760.))
+            .px_8()
+            .py_3()
+            .gap_3()
+            .items_center()
+            .child(
+                Button::new("smart-review-tour-previous", "Previous")
+                    .size(ButtonSize::Compact)
+                    .disabled(!can_go_previous)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.previous_tour_step(window, cx).log_err();
+                    })),
+            )
+            .child(
+                Label::new(format!("{} / {total}", self.tour_step_index + 1))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(div().flex_1());
+
+        let nav = match next_action {
+            SmartReviewTourNext::NextStep => nav.child(
+                Button::new("smart-review-tour-next", "Next")
+                    .size(ButtonSize::Compact)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.next_tour_step(window, cx).log_err();
+                    })),
+            ),
+            SmartReviewTourNext::OpenTree => nav.child(
+                Button::new("smart-review-tour-open-tree", "Open stack in Tree view")
+                    .size(ButtonSize::Compact)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.switch_mode(SmartReviewMode::Tree, window, cx)
+                            .log_err();
+                    })),
+            ),
+            SmartReviewTourNext::None => nav,
+        };
+
+        v_flex()
+            .flex_none()
+            .w_full()
+            .items_center()
+            .border_t_1()
+            .border_color(cx.theme().colors().border_variant)
+            .child(nav)
+            .into_any_element()
     }
 }
 
@@ -2147,16 +2985,8 @@ mod tests {
     }
 
     fn review_model(pull_requests: Vec<stack_review::PullRequest>) -> stack_review::SmartReview {
-        let stack = stack_review::Stack {
-            number: 42,
-            remote: "github.com/zed-industries/zed".into(),
-            base_ref: "main".into(),
-            head_ref: "stack".into(),
-        };
-        let review =
-            stack_review::StackReview::new(stack, pull_requests).expect("valid stack review");
-        let tour = stack_review::StackTour::new(
-            42,
+        review_model_with_tour(
+            pull_requests,
             vec![stack_review::TourStep {
                 id: "overview".into(),
                 group: "Review".into(),
@@ -2170,8 +3000,61 @@ mod tests {
                 questions: Vec::new(),
             }],
         )
-        .expect("valid stack tour");
+    }
+
+    fn review_model_with_tour(
+        pull_requests: Vec<stack_review::PullRequest>,
+        steps: Vec<stack_review::TourStep>,
+    ) -> stack_review::SmartReview {
+        let stack = stack_review::Stack {
+            number: 42,
+            remote: "github.com/zed-industries/zed".into(),
+            base_ref: "main".into(),
+            head_ref: "stack".into(),
+        };
+        let review =
+            stack_review::StackReview::new(stack, pull_requests).expect("valid stack review");
+        let tour = stack_review::StackTour::new(42, steps).expect("valid stack tour");
         stack_review::SmartReview::new(review, tour).expect("valid smart review")
+    }
+
+    fn tour_step(
+        id: &str,
+        group: &str,
+        label: &str,
+        title: &str,
+        minutes: u32,
+        pr: Option<&str>,
+        prose: &[&str],
+        look_for: &[&str],
+        citations: &[(&str, &str, &str)],
+        questions: &[(&str, &str)],
+    ) -> stack_review::TourStep {
+        stack_review::TourStep {
+            id: id.into(),
+            group: group.into(),
+            label: label.into(),
+            title: title.into(),
+            minutes,
+            pr: pr.map(str::to_owned),
+            prose: prose.iter().map(|prose| (*prose).to_owned()).collect(),
+            look_for: look_for.iter().map(|item| (*item).to_owned()).collect(),
+            files: citations
+                .iter()
+                .map(|(pr, path, note)| stack_review::TourCitation {
+                    pr: (*pr).into(),
+                    path: stack_review::RelPath::parse(*path).expect("valid citation path"),
+                    note: (*note).into(),
+                })
+                .collect(),
+            questions: questions
+                .iter()
+                .map(|(question, source)| stack_review::TourQuestion {
+                    question: (*question).into(),
+                    source: (*source).into(),
+                })
+                .collect(),
+        }
     }
 
     async fn real_workspace(
@@ -2439,6 +3322,40 @@ mod tests {
                 read_only,
                 operations_are_none,
             )
+        })
+    }
+
+    fn switch_mode_in(
+        review: &Entity<SmartReview>,
+        cx: &mut VisualTestContext,
+        mode: SmartReviewMode,
+    ) -> Result<()> {
+        review.update_in(cx, |review, window, cx| {
+            review.switch_mode(mode, window, cx)
+        })
+    }
+
+    fn select_tour_step_in(
+        review: &Entity<SmartReview>,
+        cx: &mut VisualTestContext,
+        index: usize,
+    ) -> Result<()> {
+        review.update_in(cx, |review, window, cx| {
+            review.select_tour_step(index, window, cx)
+        })
+    }
+
+    fn tour_file_editor_for(
+        review: &Entity<SmartReview>,
+        cx: &mut VisualTestContext,
+        step_id: &str,
+        pull_request_id: &str,
+        path: &str,
+    ) -> Option<Entity<SplittableEditor>> {
+        review.read_with(cx, |review, _| {
+            review
+                .tour_file_editor(step_id, pull_request_id, path)
+                .map(|editor| editor.clone())
         })
     }
 
@@ -4082,6 +4999,613 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    async fn test_tour_groups_order_bounds_and_last_action(cx: &mut TestAppContext) {
+        init_test(cx, DiffViewStyle::Unified);
+        cx.executor().allow_parking();
+
+        let (_tree, root, base_sha) = init_git_project(json!({ "a.txt": "a base\n" }));
+        write_worktree_file(&root, "a.txt", "a reviewed\n");
+        let reviewed_sha = commit_all(&root, "reviewed");
+        let review = review_model_with_tour(
+            vec![pull_request(
+                "p1",
+                101,
+                &base_sha,
+                &reviewed_sha,
+                vec![changed_file("a.txt", stack_review::FileStatus::Modified)],
+            )],
+            vec![
+                tour_step(
+                    "s1",
+                    "Overview",
+                    "Stack",
+                    "Start with the stack",
+                    1,
+                    None,
+                    &["Read the stack."],
+                    &[],
+                    &[],
+                    &[],
+                ),
+                tour_step(
+                    "s2",
+                    "PR #101 · Batching",
+                    "Batch the send",
+                    "Batch the send path",
+                    2,
+                    Some("p1"),
+                    &["Read the change."],
+                    &[],
+                    &[("p1", "a.txt", "The batching note.")],
+                    &[],
+                ),
+                tour_step(
+                    "s3",
+                    "PR #101 · Batching",
+                    "Check the edge",
+                    "Check the empty batch",
+                    1,
+                    Some("p1"),
+                    &["Check the edge."],
+                    &[],
+                    &[("p1", "a.txt", "The edge note.")],
+                    &[],
+                ),
+                tour_step(
+                    "s4",
+                    "Wrap-up",
+                    "Wrap-up",
+                    "Wrap up the review",
+                    1,
+                    None,
+                    &["Wrap up."],
+                    &[],
+                    &[],
+                    &[("Is the retry budget right?", "#101")],
+                ),
+            ],
+        );
+
+        let (repository, workspace, window) = real_workspace(cx, &root).await;
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let smart_review = open_stack_in(&mut cx, &repository, &workspace, review)
+            .await
+            .expect("open stack with tour");
+        cx.run_until_parked();
+
+        let (ids, groups) = smart_review.read_with(&mut cx, |review, _| {
+            let tour = review.tour.as_ref().expect("tour view");
+            (
+                tour.steps
+                    .iter()
+                    .map(|step| step.id.clone())
+                    .collect::<Vec<_>>(),
+                tour.steps
+                    .iter()
+                    .map(|step| step.group.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        assert_eq!(ids, vec!["s1", "s2", "s3", "s4"]);
+        assert_eq!(
+            groups,
+            vec![
+                "Overview",
+                "PR #101 · Batching",
+                "PR #101 · Batching",
+                "Wrap-up"
+            ]
+        );
+
+        switch_mode_in(&smart_review, &mut cx, SmartReviewMode::Tour).expect("switch to tour");
+        cx.run_until_parked();
+        assert_eq!(
+            smart_review.read_with(&mut cx, |review, _| review.tour_step_index),
+            0
+        );
+
+        smart_review
+            .update_in(&mut cx, |review, window, cx| {
+                review.previous_tour_step(window, cx)
+            })
+            .expect("previous at first step is a no-op");
+        assert_eq!(
+            smart_review.read_with(&mut cx, |review, _| review.tour_step_index),
+            0
+        );
+
+        select_tour_step_in(&smart_review, &mut cx, 99).expect("clamp past last step");
+        assert_eq!(
+            smart_review.read_with(&mut cx, |review, _| (
+                review.tour_step_index,
+                review.tour_next_action()
+            )),
+            (3, SmartReviewTourNext::OpenTree)
+        );
+
+        smart_review
+            .update_in(&mut cx, |review, window, cx| {
+                review.next_tour_step(window, cx)
+            })
+            .expect("next at last step is a no-op");
+        assert_eq!(
+            smart_review.read_with(&mut cx, |review, _| (review.tour_step_index, review.mode)),
+            (3, SmartReviewMode::Tour)
+        );
+
+        select_tour_step_in(&smart_review, &mut cx, 0).expect("back to first step");
+        smart_review
+            .update_in(&mut cx, |review, window, cx| {
+                review.next_tour_step(window, cx)
+            })
+            .expect("next moves one step");
+        assert_eq!(
+            smart_review.read_with(&mut cx, |review, _| review.tour_step_index),
+            1
+        );
+    }
+
+    #[gpui::test]
+    async fn test_tour_notes_use_citation_identity_across_steps_and_prs(cx: &mut TestAppContext) {
+        init_test(cx, DiffViewStyle::Unified);
+        cx.executor().allow_parking();
+
+        let first_text = "pub fn send() { /* first */ }\n";
+        let second_text = "pub fn send() { /* second */ }\n";
+        let (_tree, root, base_sha) =
+            init_git_project(json!({ "transport.rs": "pub fn send() {}\n" }));
+        write_worktree_file(&root, "transport.rs", first_text);
+        let first_sha = commit_all(&root, "first");
+        write_worktree_file(&root, "transport.rs", second_text);
+        let second_sha = commit_all(&root, "second");
+
+        let review = review_model_with_tour(
+            vec![
+                pull_request(
+                    "p1",
+                    101,
+                    &base_sha,
+                    &first_sha,
+                    vec![changed_file_with_overview(
+                        "transport.rs",
+                        stack_review::FileStatus::Modified,
+                        "Generic first overview.",
+                    )],
+                ),
+                pull_request(
+                    "p2",
+                    202,
+                    &first_sha,
+                    &second_sha,
+                    vec![changed_file_with_overview(
+                        "transport.rs",
+                        stack_review::FileStatus::Modified,
+                        "Generic second overview.",
+                    )],
+                ),
+            ],
+            vec![
+                tour_step(
+                    "s1",
+                    "Overview",
+                    "Queue side",
+                    "Read the queue side",
+                    1,
+                    Some("p1"),
+                    &["Read the first state."],
+                    &[],
+                    &[("p1", "transport.rs", "The queue side note.")],
+                    &[],
+                ),
+                tour_step(
+                    "s2",
+                    "Review",
+                    "Wiring side",
+                    "Read the wiring side",
+                    1,
+                    Some("p2"),
+                    &["Read the second state."],
+                    &[],
+                    &[("p2", "transport.rs", "The wiring side note.")],
+                    &[],
+                ),
+                tour_step(
+                    "s3",
+                    "Review",
+                    "Return to queue",
+                    "Compare with the queue side",
+                    1,
+                    Some("p1"),
+                    &["Read the first state again."],
+                    &[],
+                    &[("p1", "transport.rs", "The comparison note.")],
+                    &[],
+                ),
+            ],
+        );
+
+        let (repository, workspace, window) = real_workspace(cx, &root).await;
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let smart_review = open_stack_in(&mut cx, &repository, &workspace, review)
+            .await
+            .expect("open stack with shared paths");
+        cx.run_until_parked();
+
+        switch_mode_in(&smart_review, &mut cx, SmartReviewMode::Tour).expect("switch to tour");
+        cx.run_until_parked();
+
+        let first_note = smart_review.read_with(&mut cx, |review, _| {
+            review.current_tour_step().expect("first step").citations[0]
+                .note
+                .clone()
+        });
+        assert_eq!(first_note, "The queue side note.");
+        assert_ne!(first_note, "Generic first overview.");
+
+        let first_editor = tour_file_editor_for(&smart_review, &mut cx, "s1", "p1", "transport.rs")
+            .expect("first step editor");
+        assert_eq!(editor_texts(&first_editor, &mut cx).1, first_text);
+
+        select_tour_step_in(&smart_review, &mut cx, 1).expect("select second step");
+        cx.run_until_parked();
+        let second_note = smart_review.read_with(&mut cx, |review, _| {
+            review.current_tour_step().expect("second step").citations[0]
+                .note
+                .clone()
+        });
+        assert_eq!(second_note, "The wiring side note.");
+        assert_ne!(second_note, "Generic second overview.");
+
+        let second_editor =
+            tour_file_editor_for(&smart_review, &mut cx, "s2", "p2", "transport.rs")
+                .expect("second step editor");
+        assert_eq!(editor_texts(&second_editor, &mut cx).1, second_text);
+        assert_ne!(first_editor.entity_id(), second_editor.entity_id());
+
+        select_tour_step_in(&smart_review, &mut cx, 2).expect("select third step");
+        cx.run_until_parked();
+        let third_editor = tour_file_editor_for(&smart_review, &mut cx, "s3", "p1", "transport.rs")
+            .expect("third step editor");
+        assert_eq!(editor_texts(&third_editor, &mut cx).1, first_text);
+        assert_ne!(first_editor.entity_id(), third_editor.entity_id());
+    }
+
+    #[gpui::test]
+    async fn test_tour_first_visit_expands_and_later_visits_remember_folds(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx, DiffViewStyle::Unified);
+        cx.executor().allow_parking();
+
+        let (_tree, root, base_sha) = init_git_project(json!({
+            "a.txt": "a base\n",
+            "b.txt": "b base\n",
+        }));
+        write_worktree_file(&root, "a.txt", "a reviewed\n");
+        write_worktree_file(&root, "b.txt", "b reviewed\n");
+        let reviewed_sha = commit_all(&root, "reviewed");
+        let review = review_model_with_tour(
+            vec![pull_request(
+                "p1",
+                101,
+                &base_sha,
+                &reviewed_sha,
+                vec![
+                    changed_file("a.txt", stack_review::FileStatus::Modified),
+                    changed_file("b.txt", stack_review::FileStatus::Modified),
+                ],
+            )],
+            vec![
+                tour_step(
+                    "s1",
+                    "Overview",
+                    "Both files",
+                    "Start with both files",
+                    1,
+                    Some("p1"),
+                    &["Read both files."],
+                    &[],
+                    &[
+                        ("p1", "a.txt", "Note for a."),
+                        ("p1", "b.txt", "Note for b."),
+                    ],
+                    &[],
+                ),
+                tour_step(
+                    "s2",
+                    "Review",
+                    "Second step",
+                    "Nothing cited here",
+                    1,
+                    None,
+                    &["Nothing to read."],
+                    &[],
+                    &[],
+                    &[],
+                ),
+            ],
+        );
+
+        let (repository, workspace, window) = real_workspace(cx, &root).await;
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let smart_review = open_stack_in(&mut cx, &repository, &workspace, review)
+            .await
+            .expect("open stack with two files");
+        cx.run_until_parked();
+
+        switch_mode_in(&smart_review, &mut cx, SmartReviewMode::Tour).expect("switch to tour");
+        cx.run_until_parked();
+        assert!(tour_file_editor_for(&smart_review, &mut cx, "s1", "p1", "a.txt").is_some());
+        assert!(tour_file_editor_for(&smart_review, &mut cx, "s1", "p1", "b.txt").is_some());
+
+        set_node_open_in(
+            &smart_review,
+            &mut cx,
+            &tour_file_node_id("s1", "p1", "a.txt"),
+            false,
+        )
+        .expect("fold first citation");
+        assert!(tour_file_editor_for(&smart_review, &mut cx, "s1", "p1", "a.txt").is_none());
+        assert!(tour_file_editor_for(&smart_review, &mut cx, "s1", "p1", "b.txt").is_some());
+
+        select_tour_step_in(&smart_review, &mut cx, 1).expect("select second step");
+        assert!(tour_file_editor_for(&smart_review, &mut cx, "s1", "p1", "b.txt").is_none());
+        select_tour_step_in(&smart_review, &mut cx, 0).expect("return to first step");
+        cx.run_until_parked();
+        assert!(
+            tour_file_editor_for(&smart_review, &mut cx, "s1", "p1", "a.txt").is_none(),
+            "first visit auto-expands, later visits keep the reviewer's fold"
+        );
+        assert!(tour_file_editor_for(&smart_review, &mut cx, "s1", "p1", "b.txt").is_some());
+
+        switch_mode_in(&smart_review, &mut cx, SmartReviewMode::Tree).expect("switch to tree");
+        switch_mode_in(&smart_review, &mut cx, SmartReviewMode::Tour).expect("back to tour");
+        assert!(tour_file_editor_for(&smart_review, &mut cx, "s1", "p1", "a.txt").is_none());
+        assert!(tour_file_editor_for(&smart_review, &mut cx, "s1", "p1", "b.txt").is_some());
+    }
+
+    #[gpui::test]
+    async fn test_tree_and_tour_folds_are_independent_and_hidden_mode_releases_editors(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx, DiffViewStyle::Unified);
+        cx.executor().allow_parking();
+
+        let (_tree, root, base_sha) = init_git_project(json!({ "a.txt": "a base\n" }));
+        write_worktree_file(&root, "a.txt", "a reviewed\n");
+        let reviewed_sha = commit_all(&root, "reviewed");
+        let review = review_model_with_tour(
+            vec![pull_request(
+                "p1",
+                101,
+                &base_sha,
+                &reviewed_sha,
+                vec![changed_file("a.txt", stack_review::FileStatus::Modified)],
+            )],
+            vec![tour_step(
+                "s1",
+                "Overview",
+                "One file",
+                "Read the file",
+                1,
+                Some("p1"),
+                &["Read the file."],
+                &[],
+                &[("p1", "a.txt", "The tour note.")],
+                &[],
+            )],
+        );
+
+        let (repository, workspace, window) = real_workspace(cx, &root).await;
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let smart_review = open_stack_in(&mut cx, &repository, &workspace, review)
+            .await
+            .expect("open stack");
+        cx.run_until_parked();
+
+        let tree_id = file_node_id("p1", "a.txt");
+        let tour_id = tour_file_node_id("s1", "p1", "a.txt");
+        smart_review.update(&mut cx, |review, _| {
+            review
+                .tree_scroll_handle
+                .set_offset(point(px(0.), px(-120.)));
+            review
+                .tour_scroll_handle
+                .set_offset(point(px(0.), px(-120.)));
+        });
+        set_node_open_in(&smart_review, &mut cx, &tree_id, true).expect("open tree file");
+        assert!(file_editor_for(&smart_review, &mut cx, "p1", "a.txt").is_some());
+
+        switch_mode_in(&smart_review, &mut cx, SmartReviewMode::Tour).expect("switch to tour");
+        cx.run_until_parked();
+        assert_eq!(
+            smart_review.read_with(&mut cx, |review, _| {
+                (
+                    review.tree_scroll_handle.offset().y,
+                    review.tour_scroll_handle.offset().y,
+                )
+            }),
+            (px(0.), px(0.)),
+            "switching modes starts the new body at the top"
+        );
+        assert!(
+            file_editor_for(&smart_review, &mut cx, "p1", "a.txt").is_none(),
+            "the tree editor is released while tour is showing"
+        );
+        assert!(tour_file_editor_for(&smart_review, &mut cx, "s1", "p1", "a.txt").is_some());
+        assert!(smart_review.read_with(&mut cx, |review, _| review.is_expanded(&tree_id)));
+        assert!(smart_review.read_with(&mut cx, |review, _| review.is_expanded(&tour_id)));
+
+        switch_mode_in(&smart_review, &mut cx, SmartReviewMode::Tree).expect("switch to tree");
+        cx.run_until_parked();
+        assert!(tour_file_editor_for(&smart_review, &mut cx, "s1", "p1", "a.txt").is_none());
+        assert!(file_editor_for(&smart_review, &mut cx, "p1", "a.txt").is_some());
+
+        set_node_open_in(&smart_review, &mut cx, &tree_id, false).expect("fold tree file");
+        assert!(!smart_review.read_with(&mut cx, |review, _| review.is_expanded(&tree_id)));
+        assert!(smart_review.read_with(&mut cx, |review, _| review.is_expanded(&tour_id)));
+
+        switch_mode_in(&smart_review, &mut cx, SmartReviewMode::Tour).expect("switch to tour");
+        assert!(smart_review.read_with(&mut cx, |review, _| review.is_expanded(&tour_id)));
+        assert!(!smart_review.read_with(&mut cx, |review, _| review.is_expanded(&tree_id)));
+    }
+
+    #[gpui::test]
+    async fn test_absent_tour_is_hidden_and_safe(cx: &mut TestAppContext) {
+        init_test(cx, DiffViewStyle::Unified);
+
+        let (payload, content) = SmartReview::fixture();
+        let (fixture_review, window) = open_fixture(cx, payload, content).await;
+        let mut cx = VisualTestContext::from_window(window, cx);
+        cx.run_until_parked();
+        assert!(fixture_review.read_with(&mut cx, |review, _| review.tour.is_none()));
+        switch_mode_in(&fixture_review, &mut cx, SmartReviewMode::Tour)
+            .expect("absent tour is safe");
+        assert_eq!(
+            fixture_review.read_with(&mut cx, |review, _| review.mode),
+            SmartReviewMode::Tree
+        );
+    }
+
+    #[gpui::test]
+    async fn test_empty_tour_is_explicit_and_safe(cx: &mut TestAppContext) {
+        init_test(cx, DiffViewStyle::Unified);
+        cx.executor().allow_parking();
+        let (_tree, root, base_sha) = init_git_project(json!({ "a.txt": "a base\n" }));
+        write_worktree_file(&root, "a.txt", "a reviewed\n");
+        let reviewed_sha = commit_all(&root, "reviewed");
+        let review = review_model(vec![pull_request(
+            "p1",
+            101,
+            &base_sha,
+            &reviewed_sha,
+            vec![changed_file("a.txt", stack_review::FileStatus::Modified)],
+        )]);
+        let (repository, workspace, window) = real_workspace(cx, &root).await;
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let smart_review = open_stack_in(&mut cx, &repository, &workspace, review)
+            .await
+            .expect("open stack");
+        cx.run_until_parked();
+
+        smart_review
+            .update_in(&mut cx, |review, window, cx| {
+                review.tour = Some(SmartReviewTourView::default());
+                review.switch_mode(SmartReviewMode::Tour, window, cx)
+            })
+            .expect("empty tour is safe");
+        cx.run_until_parked();
+        assert!(smart_review.read_with(&mut cx, |review, _| {
+            review
+                .tour
+                .as_ref()
+                .is_some_and(SmartReviewTourView::is_empty)
+        }));
+        assert!(smart_review.read_with(&mut cx, |review, _| review.current_tour_step().is_none()));
+        assert_eq!(
+            smart_review.read_with(&mut cx, |review, _| review.tour_next_action()),
+            SmartReviewTourNext::None
+        );
+
+        switch_mode_in(&smart_review, &mut cx, SmartReviewMode::Tree).expect("back to tree");
+        let tree_id = file_node_id("p1", "a.txt");
+        set_node_open_in(&smart_review, &mut cx, &tree_id, true).expect("tree still works");
+        assert!(file_editor_for(&smart_review, &mut cx, "p1", "a.txt").is_some());
+    }
+
+    #[gpui::test]
+    async fn test_tour_keyboard_context_does_not_shadow_editor_keys(cx: &mut TestAppContext) {
+        init_test(cx, DiffViewStyle::Unified);
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            cx.bind_keys([
+                gpui::KeyBinding::new("right", NextTourStep, Some("SmartReviewTour && !Editor")),
+                gpui::KeyBinding::new("left", PreviousTourStep, Some("SmartReviewTour && !Editor")),
+            ]);
+        });
+
+        let (_tree, root, base_sha) = init_git_project(json!({ "a.txt": "a base\n" }));
+        write_worktree_file(&root, "a.txt", "a reviewed\n");
+        let reviewed_sha = commit_all(&root, "reviewed");
+        let review = review_model_with_tour(
+            vec![pull_request(
+                "p1",
+                101,
+                &base_sha,
+                &reviewed_sha,
+                vec![changed_file("a.txt", stack_review::FileStatus::Modified)],
+            )],
+            vec![
+                tour_step(
+                    "s1",
+                    "Overview",
+                    "One",
+                    "Read one",
+                    1,
+                    Some("p1"),
+                    &["Read one."],
+                    &[],
+                    &[("p1", "a.txt", "The note.")],
+                    &[],
+                ),
+                tour_step(
+                    "s2",
+                    "Review",
+                    "Two",
+                    "Read two",
+                    1,
+                    Some("p1"),
+                    &["Read two."],
+                    &[],
+                    &[],
+                    &[],
+                ),
+            ],
+        );
+
+        let (repository, workspace, window) = real_workspace(cx, &root).await;
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let smart_review = open_stack_in(&mut cx, &repository, &workspace, review)
+            .await
+            .expect("open stack");
+        cx.run_until_parked();
+        switch_mode_in(&smart_review, &mut cx, SmartReviewMode::Tour).expect("switch to tour");
+        smart_review.update_in(&mut cx, |review, window, cx| {
+            review.focus_handle.focus(window, cx);
+        });
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("right");
+        cx.run_until_parked();
+        assert_eq!(
+            smart_review.read_with(&mut cx, |review, _| review.tour_step_index),
+            1
+        );
+        cx.simulate_keystrokes("left");
+        cx.run_until_parked();
+        assert_eq!(
+            smart_review.read_with(&mut cx, |review, _| review.tour_step_index),
+            0
+        );
+
+        let editor =
+            tour_file_editor_for(&smart_review, &mut cx, "s1", "p1", "a.txt").expect("tour editor");
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor
+                .rhs_editor()
+                .update(cx, |editor, cx| editor.focus_handle(cx).focus(window, cx));
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("right");
+        cx.run_until_parked();
+        assert_eq!(
+            smart_review.read_with(&mut cx, |review, _| review.tour_step_index),
+            0,
+            "editor focus keeps the editor's arrow binding"
+        );
+    }
+
     fn capture_and_assert_smart_review(
         headless: &mut HeadlessAppContext,
         window_handle: AnyWindowHandle,
@@ -4810,6 +6334,387 @@ mod tests {
             &mut headless,
             window_handle,
             Path::new("/workspace/opendesign-review/multi-pr-tree-smart-review-gpui.png"),
+        );
+    }
+
+    #[test]
+    #[ignore = "renders a PNG through the headless wgpu renderer; run explicitly"]
+    fn render_tour_smart_review_headless() {
+        let transport_base = indoc! {r#"
+            use std::time::Duration;
+
+            pub struct Transport {
+                retries: u32,
+            }
+
+            impl Transport {
+                pub fn new() -> Self {
+                    Self { retries: 1 }
+                }
+
+                pub fn retry_delay(&self) -> Duration {
+                    Duration::from_millis(100)
+                }
+            }
+        "#};
+        let transport_one = indoc! {r#"
+            use std::time::Duration;
+
+            pub struct Transport {
+                retries: u32,
+                backoff: Duration,
+            }
+
+            impl Transport {
+                pub fn new() -> Self {
+                    Self {
+                        retries: 3,
+                        backoff: Duration::from_millis(100),
+                    }
+                }
+
+                pub fn retry_delay(&self, attempt: u32) -> Duration {
+                    self.backoff * 2u32.saturating_pow(attempt)
+                }
+            }
+        "#};
+        let transport_two = indoc! {r#"
+            use std::time::Duration;
+
+            pub struct Transport {
+                retries: u32,
+                backoff: Duration,
+                jitter: Duration,
+            }
+
+            impl Transport {
+                pub fn new() -> Self {
+                    Self {
+                        retries: 3,
+                        backoff: Duration::from_millis(100),
+                        jitter: Duration::from_millis(15),
+                    }
+                }
+
+                pub fn retry_delay(&self, attempt: u32) -> Duration {
+                    self.backoff * 2u32.saturating_pow(attempt) + self.jitter
+                }
+            }
+        "#};
+        let guide_base = "# Replay guide\n\nRetries share one transport.\n";
+        let guide_reviewed = "# Replay guide\n\nRetries share one transport and are audited.\n";
+
+        let (_tree, root, base_sha) = init_git_project(json!({
+            "crates/replay/transport.rs": transport_base,
+            "docs/guide.md": guide_base,
+        }));
+        write_worktree_file(&root, "crates/replay/transport.rs", transport_one);
+        write_worktree_file(&root, "docs/guide.md", guide_reviewed);
+        let one_sha = commit_all(&root, "one");
+        write_worktree_file(&root, "crates/replay/transport.rs", transport_two);
+        let two_sha = commit_all(&root, "two");
+
+        let first = with_dir_overviews(
+            pull_request(
+                "p1",
+                900,
+                &base_sha,
+                &one_sha,
+                vec![
+                    changed_file_with_overview(
+                        "crates/replay/transport.rs",
+                        stack_review::FileStatus::Modified,
+                        "Adds exponential backoff and keeps the public retry helper.",
+                    ),
+                    changed_file_with_overview(
+                        "docs/guide.md",
+                        stack_review::FileStatus::Modified,
+                        "Documents the new retry behaviour.",
+                    ),
+                ],
+            ),
+            &[
+                ("crates", "Crates overview: replay owns retry policy."),
+                ("crates/replay", "Replay overview: transport gains backoff."),
+                ("docs", "Docs overview: the guide covers retry semantics."),
+            ],
+        );
+        let second = with_dir_overviews(
+            pull_request(
+                "p2",
+                101,
+                &one_sha,
+                &two_sha,
+                vec![changed_file_with_overview(
+                    "crates/replay/transport.rs",
+                    stack_review::FileStatus::Modified,
+                    "The same transport file now adds jitter on top of backoff.",
+                )],
+            ),
+            &[
+                ("crates", "Crates overview: replay owns retry policy."),
+                (
+                    "crates/replay",
+                    "Replay overview: jitter is added to the delay.",
+                ),
+            ],
+        );
+        let review = review_model_with_tour(
+            vec![first, second],
+            vec![
+                tour_step(
+                    "s1",
+                    "Overview",
+                    "Stack",
+                    "Two steps through the retry stack",
+                    1,
+                    None,
+                    &[
+                        "The stack moves from a fixed delay to backoff, then adds jitter.",
+                        "Both PRs touch `Transport`.",
+                    ],
+                    &[],
+                    &[],
+                    &[],
+                ),
+                tour_step(
+                    "s2",
+                    "PR #900 · Batching",
+                    "Backoff",
+                    "Backoff replaces the fixed retry delay",
+                    2,
+                    Some("p1"),
+                    &[
+                        "`retry_delay` now grows with the attempt number instead of returning one fixed duration.",
+                        "The public constructor still works for existing callers.",
+                    ],
+                    &[
+                        "The retry loop that feeds `attempt` into `retry_delay`.",
+                        "The public API that must keep its shape.",
+                    ],
+                    &[(
+                        "p1",
+                        "crates/replay/transport.rs",
+                        "Start with the delay calculation: the attempt number is now part of the policy.",
+                    )],
+                    &[(
+                        "Does exponential backoff belong inside `Transport`?",
+                        "#4821",
+                    )],
+                ),
+                tour_step(
+                    "s3",
+                    "PR #101 · Retry",
+                    "Jitter",
+                    "Jitter is layered on top of backoff",
+                    1,
+                    Some("p2"),
+                    &["The same path now adds jitter to every delay."],
+                    &[],
+                    &[(
+                        "p2",
+                        "crates/replay/transport.rs",
+                        "The same path, read for the second PR: jitter is the new term.",
+                    )],
+                    &[],
+                ),
+                tour_step(
+                    "s4",
+                    "Wrap-up",
+                    "Wrap-up",
+                    "Confirm the stack is coherent",
+                    1,
+                    None,
+                    &["Nothing cited here; open the stack in Tree view for the full diff."],
+                    &[],
+                    &[],
+                    &[("Is jitter bounded per attempt?", "#4822")],
+                ),
+            ],
+        );
+
+        let text_system = Arc::new(CosmicTextSystem::new("sans"));
+        let mut headless = HeadlessAppContext::with_platform(text_system, Arc::new(Assets), || {
+            gpui_platform::current_headless_renderer()
+        });
+        headless.allow_parking();
+
+        let app_state = headless.update(headless_real_fs_app_state);
+        let project = headless.update(|cx| {
+            Project::local(
+                app_state.client.clone(),
+                app_state.node_runtime.clone(),
+                app_state.user_store.clone(),
+                app_state.languages.clone(),
+                app_state.fs.clone(),
+                None,
+                LocalProjectFlags {
+                    init_worktree_trust: false,
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        let window = headless
+            .open_window(size(px(1440.0), px(1100.0)), |window, cx| {
+                cx.new(|cx| Workspace::new(None, project.clone(), app_state.clone(), window, cx))
+            })
+            .expect("headless window");
+        headless.run_until_parked();
+
+        let workspace = window.root(&mut headless).expect("window root");
+        let window_handle: AnyWindowHandle = window.into();
+
+        let setup_done = Rc::new(RefCell::new(false));
+        headless.update(|cx| {
+            let project = project.clone();
+            let root = root.clone();
+            let setup_done = setup_done.clone();
+            cx.spawn(async move |cx| {
+                project
+                    .update(cx, |project, cx| project.create_worktree(&root, true, cx))
+                    .await
+                    .expect("create real Git worktree");
+                project
+                    .update(cx, |project, cx| project.git_scans_complete(cx))
+                    .await;
+                *setup_done.borrow_mut() = true;
+            })
+            .detach();
+        });
+        for _ in 0..500 {
+            headless.run_until_parked();
+            if *setup_done.borrow() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            *setup_done.borrow(),
+            "real Git project setup should complete"
+        );
+        let repository = headless.update(|cx| {
+            project.read_with(cx, |project, cx| {
+                project
+                    .active_repository(cx)
+                    .expect("real Git repository should be active")
+            })
+        });
+
+        let review_slot = Rc::new(RefCell::new(None));
+        headless
+            .update_window(window_handle, |_, window, cx| {
+                let task = workspace.update(cx, |workspace, cx| {
+                    SmartReview::open_stack(
+                        repository.clone(),
+                        review,
+                        workspace.weak_handle(),
+                        window,
+                        cx,
+                    )
+                });
+                let review_slot = review_slot.clone();
+                cx.spawn(async move |_cx| {
+                    let result = task.await.map_err(|error| format!("{error:#}"));
+                    *review_slot.borrow_mut() = Some(result);
+                })
+                .detach();
+            })
+            .expect("open Tour Smart Review update");
+        for _ in 0..500 {
+            headless.run_until_parked();
+            if review_slot.borrow().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let review_result = review_slot.borrow();
+        let review = review_result
+            .as_ref()
+            .expect("Tour Smart Review should open headlessly")
+            .as_ref()
+            .unwrap_or_else(|error| panic!("Tour Smart Review failed: {error}"))
+            .clone();
+        assert!(headless.update(|cx| {
+            workspace
+                .read(cx)
+                .active_item_as::<SmartReview>(cx)
+                .is_some_and(|active| active == review)
+        }));
+
+        headless
+            .update_window(window_handle, |_, window, cx| {
+                review.update(cx, |review, cx| {
+                    review
+                        .switch_mode(SmartReviewMode::Tour, window, cx)
+                        .expect("switch to tour");
+                    review
+                        .select_tour_step(1, window, cx)
+                        .expect("select the cited step");
+                });
+            })
+            .expect("set tour state");
+        headless.run_until_parked();
+
+        let (groups, title, note, look_for, questions, next_action, editor_text) =
+            headless.update(|cx| {
+                review.read_with(cx, |review, cx| {
+                    let tour = review.tour.as_ref().expect("tour view");
+                    let step = tour.step(review.tour_step_index).expect("selected step");
+                    let editor = review
+                        .file_editors
+                        .get(&tour_file_node_id("s2", "p1", "crates/replay/transport.rs"))
+                        .expect("selected citation editor");
+                    let rhs_editor = editor.editor.read(cx).rhs_editor();
+                    let multibuffer = rhs_editor.read(cx).buffer().read(cx);
+                    let buffer = multibuffer
+                        .all_buffers()
+                        .into_iter()
+                        .next()
+                        .expect("file editor has a buffer");
+                    (
+                        tour.steps
+                            .iter()
+                            .map(|step| step.group.clone())
+                            .collect::<Vec<_>>(),
+                        step.title.clone(),
+                        step.citations[0].note.clone(),
+                        step.look_for.clone(),
+                        step.questions.clone(),
+                        review.tour_next_action(),
+                        buffer.read(cx).snapshot().text(),
+                    )
+                })
+            });
+
+        assert_eq!(
+            groups,
+            vec![
+                "Overview",
+                "PR #900 · Batching",
+                "PR #101 · Retry",
+                "Wrap-up",
+            ]
+        );
+        assert_eq!(title, "Backoff replaces the fixed retry delay");
+        assert_eq!(
+            note,
+            "Start with the delay calculation: the attempt number is now part of the policy."
+        );
+        assert_eq!(look_for.len(), 2);
+        assert_eq!(questions.len(), 1);
+        assert_eq!(
+            questions[0].question,
+            "Does exponential backoff belong inside `Transport`?"
+        );
+        assert_eq!(next_action, SmartReviewTourNext::NextStep);
+        assert_eq!(editor_text, transport_one);
+
+        capture_and_assert_smart_review(
+            &mut headless,
+            window_handle,
+            Path::new("/workspace/opendesign-review/tour-smart-review-gpui.png"),
         );
     }
 }

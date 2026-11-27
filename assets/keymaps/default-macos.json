@@ -1775,6 +1775,13 @@
     },
   },
   {
+    "context": "SmartReviewTour && !Editor",
+    "bindings": {
+      "left": "smart_review::PreviousTourStep",
+      "right": "smart_review::NextTourStep",
+    },
+  },
+  {
     "context": "SkillCreator",
     "use_key_equivalents": true,
     "bindings": {
