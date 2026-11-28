@@ -1985,12 +1985,42 @@ impl SmartReview {
             .upgrade()
             .context("Smart Review workspace was dropped")?;
         window.defer(cx, move |window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                let editor = workspace.open_project_item::<Editor>(
-                    None, buffer, true, true, false, false, window, cx,
-                );
-                editor.update(cx, |editor, _| editor.set_read_only(true));
-            });
+            workspace
+                .downgrade()
+                .update(cx, |workspace, cx| {
+                    let existing = workspace.panes().iter().find_map(|pane| {
+                        let index =
+                            pane.read(cx)
+                                .items()
+                                .enumerate()
+                                .find_map(|(index, item)| {
+                                    let editor = item.downcast::<Editor>()?;
+                                    let singleton =
+                                        editor.read(cx).buffer().read(cx).as_singleton()?;
+                                    (singleton == buffer).then_some(index)
+                                })?;
+                        Some((pane.clone(), index))
+                    });
+                    if let Some((pane, index)) = existing {
+                        pane.update(cx, |pane, cx| {
+                            pane.activate_item(index, true, true, window, cx);
+                        });
+                        return;
+                    }
+
+                    let editor = workspace.open_project_item::<Editor>(
+                        None,
+                        buffer.clone(),
+                        true,
+                        true,
+                        false,
+                        false,
+                        window,
+                        cx,
+                    );
+                    editor.update(cx, |editor, _| editor.set_read_only(true));
+                })
+                .log_err();
         });
         Ok(())
     }
@@ -5059,6 +5089,44 @@ mod tests {
             );
             assert_eq!(editor.buffer().read(cx).snapshot(cx).text(), expected_head);
         });
+
+        review
+            .update_in(&mut cx, |review, window, cx| {
+                review.open_file(&file_id, window, cx)
+            })
+            .expect("second open file action");
+        cx.run_until_parked();
+
+        let (editor_count, active_buffer) = workspace.read_with(&mut cx, |workspace, cx| {
+            let editor_count = workspace
+                .active_pane()
+                .read(cx)
+                .items()
+                .filter_map(|item| item.downcast::<Editor>())
+                .filter(|editor| {
+                    editor
+                        .read(cx)
+                        .buffer()
+                        .read(cx)
+                        .as_singleton()
+                        .is_some_and(|singleton| singleton == head_buffer)
+                })
+                .count();
+            let active_buffer = workspace
+                .active_item_as::<Editor>(cx)
+                .expect("Open File keeps an editor active")
+                .read(cx)
+                .buffer()
+                .read(cx)
+                .as_singleton()
+                .expect("active Git blob buffer");
+            (editor_count, active_buffer)
+        });
+        assert_eq!(
+            editor_count, 1,
+            "repeated Open File clicks must reuse the existing tab"
+        );
+        assert_eq!(active_buffer, head_buffer);
     }
 
     #[gpui::test]
@@ -5155,6 +5223,48 @@ mod tests {
         assert!(display_rows > 0, "deleted hunk must be visible");
         assert!(all_expanded);
         assert!(operations_are_none);
+
+        let file_id = file_node_id("fixture-pr", "crates/replay/src/transport.rs");
+        let workspace = review.read_with(&mut cx, |review, _| {
+            review.workspace.upgrade().expect("workspace")
+        });
+        let head_buffer = review.read_with(&mut cx, |review, _| {
+            review
+                .loaded_file_for(&file_id)
+                .expect("loaded deleted file")
+                .head_buffer
+                .clone()
+        });
+        for _ in 0..2 {
+            review
+                .update_in(&mut cx, |review, window, cx| {
+                    review.open_file(&file_id, window, cx)
+                })
+                .expect("open deleted file");
+            cx.run_until_parked();
+        }
+        let editor_count = workspace.read_with(&mut cx, |workspace, cx| {
+            let editor = workspace
+                .active_item_as::<Editor>(cx)
+                .expect("deleted file opens an editor");
+            assert!(editor.read(cx).read_only(cx));
+            assert_eq!(editor.read(cx).buffer().read(cx).snapshot(cx).text(), "");
+            workspace
+                .active_pane()
+                .read(cx)
+                .items()
+                .filter_map(|item| item.downcast::<Editor>())
+                .filter(|editor| {
+                    editor
+                        .read(cx)
+                        .buffer()
+                        .read(cx)
+                        .as_singleton()
+                        .is_some_and(|singleton| singleton == head_buffer)
+                })
+                .count()
+        });
+        assert_eq!(editor_count, 1, "deleted-file Open File must reuse its tab");
     }
 
     #[gpui::test]
@@ -5478,6 +5588,54 @@ mod tests {
         assert_eq!(
             review_file_texts(&smart_review, &mut cx),
             vec![("modified.txt".into(), "base\n".into(), "reviewed\n".into())]
+        );
+
+        let file_id = file_node_id("p1", "modified.txt");
+        let head_buffer = smart_review.read_with(&mut cx, |review, _| {
+            review
+                .loaded_file_for(&file_id)
+                .expect("loaded file")
+                .head_buffer
+                .clone()
+        });
+        for _ in 0..2 {
+            smart_review
+                .update_in(&mut cx, |review, window, cx| {
+                    review.open_file(&file_id, window, cx)
+                })
+                .expect("open reviewed file");
+            cx.run_until_parked();
+        }
+
+        let (text, editor_count) = workspace.read_with(&mut cx, |workspace, cx| {
+            let editor_count = workspace
+                .active_pane()
+                .read(cx)
+                .items()
+                .filter_map(|item| item.downcast::<Editor>())
+                .filter(|editor| {
+                    editor
+                        .read(cx)
+                        .buffer()
+                        .read(cx)
+                        .as_singleton()
+                        .is_some_and(|singleton| singleton == head_buffer)
+                })
+                .count();
+            let text = workspace
+                .active_item_as::<Editor>(cx)
+                .expect("Open File activates an editor")
+                .read(cx)
+                .buffer()
+                .read(cx)
+                .snapshot(cx)
+                .text();
+            (text, editor_count)
+        });
+        assert_eq!(editor_count, 1, "Open File must reuse the same tab");
+        assert_eq!(
+            text, "reviewed\n",
+            "Open File must use the reviewed Git blob"
         );
     }
 
