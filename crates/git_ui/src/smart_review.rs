@@ -4769,6 +4769,288 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_breadcrumbs_track_focus_and_open_ancestors(cx: &mut TestAppContext) {
+        init_test(cx, DiffViewStyle::Unified);
+        let (payload, content) = SmartReview::fixture();
+        let (review, window) = open_fixture(cx, payload, content).await;
+        let mut cx = VisualTestContext::from_window(window, cx);
+        cx.run_until_parked();
+
+        let pull_request_id = "fixture-pr";
+        let path = "crates/replay/src/transport.rs";
+        let file_id = file_node_id(pull_request_id, path);
+        review
+            .update_in(&mut cx, |review, window, cx| {
+                review.expanded_nodes.clear();
+                review.focused_node = None;
+                review.sync_file_editors(window, cx)
+            })
+            .expect("reset folds");
+        cx.run_until_parked();
+
+        assert_eq!(
+            review.read_with(&mut cx, |review, _| review.breadcrumbs()),
+            vec![SmartReviewCrumb {
+                label: "Stack #137".into(),
+                target: SmartReviewCrumbTarget::Stack,
+                separator: None,
+            }]
+        );
+
+        review.update(&mut cx, |review, _| {
+            review.focus_node(Some(file_id.clone()));
+        });
+        assert_eq!(
+            review
+                .read_with(&mut cx, |review, _| review.breadcrumbs())
+                .into_iter()
+                .map(|crumb| crumb.label)
+                .collect::<Vec<_>>(),
+            vec![
+                "Stack #137",
+                "PR #4821",
+                "crates",
+                "replay",
+                "src",
+                "transport.rs"
+            ]
+        );
+
+        let directory_id = directory_node_id(pull_request_id, "crates/replay");
+        review
+            .update_in(&mut cx, |review, window, cx| {
+                review.select_breadcrumb(
+                    SmartReviewCrumbTarget::Directory {
+                        pull_request_id: pull_request_id.into(),
+                        path: "crates/replay".into(),
+                    },
+                    window,
+                    cx,
+                )
+            })
+            .expect("select directory crumb");
+        cx.run_until_parked();
+
+        let (focused, expanded, file_open) = review.read_with(&mut cx, |review, _| {
+            (
+                review.focused_node.clone(),
+                review.expanded_nodes.clone(),
+                review.is_expanded(&file_id),
+            )
+        });
+        assert_eq!(focused, Some(directory_id.clone()));
+        assert!(expanded.contains(&pull_request_node_id(pull_request_id)));
+        assert!(expanded.contains(&directory_node_id(pull_request_id, "crates")));
+        assert!(
+            !expanded.contains(&directory_id),
+            "a crumb focuses its target without changing the target's fold state"
+        );
+        assert!(!expanded.contains(&directory_node_id(pull_request_id, "crates/replay/src")));
+        assert!(
+            !file_open,
+            "selecting an ancestor must not fold or open the file"
+        );
+
+        review
+            .update_in(&mut cx, |review, window, cx| {
+                review.select_breadcrumb(
+                    SmartReviewCrumbTarget::File {
+                        pull_request_id: pull_request_id.into(),
+                        path: path.into(),
+                    },
+                    window,
+                    cx,
+                )
+            })
+            .expect("select file crumb");
+        cx.run_until_parked();
+        let (focused, expanded, file_open) = review.read_with(&mut cx, |review, _| {
+            (
+                review.focused_node.clone(),
+                review.expanded_nodes.clone(),
+                review.is_expanded(&file_id),
+            )
+        });
+        assert_eq!(focused, Some(file_id.clone()));
+        assert!(expanded.contains(&directory_node_id(pull_request_id, "crates/replay/src")));
+        assert!(
+            !file_open,
+            "opening ancestors must preserve the file's own fold state"
+        );
+
+        review
+            .update_in(&mut cx, |review, window, cx| {
+                review.select_breadcrumb(SmartReviewCrumbTarget::Stack, window, cx)
+            })
+            .expect("select stack crumb");
+        assert_eq!(
+            review.read_with(&mut cx, |review, _| (
+                review.focused_node.clone(),
+                review.breadcrumbs().len()
+            )),
+            (None, 1)
+        );
+    }
+
+    #[gpui::test]
+    async fn test_diff_layout_applies_to_live_and_future_editors(cx: &mut TestAppContext) {
+        init_test(cx, DiffViewStyle::Unified);
+        let (payload, content) = SmartReview::fixture();
+        let (review, window) = open_fixture(cx, payload, content).await;
+        let mut cx = VisualTestContext::from_window(window, cx);
+        cx.run_until_parked();
+
+        let file_editor = file_editor_for(
+            &review,
+            &mut cx,
+            "fixture-pr",
+            "crates/replay/src/transport.rs",
+        )
+        .expect("fixture editor");
+        assert_eq!(
+            file_editor.read_with(&mut cx, |editor, _| editor.diff_view_style()),
+            DiffViewStyle::Unified
+        );
+
+        review
+            .update_in(&mut cx, |review, window, cx| {
+                review.set_diff_view_style(DiffViewStyle::Split, window, cx)
+            })
+            .expect("switch to split");
+        cx.run_until_parked();
+        assert_eq!(
+            review.read_with(&mut cx, |review, _| review.diff_view_style),
+            DiffViewStyle::Split
+        );
+        assert!(
+            file_editor.read_with(&mut cx, |editor, _| editor.is_split()),
+            "live editor must follow the review's diff layout"
+        );
+
+        let file_id = file_node_id("fixture-pr", "crates/replay/src/transport.rs");
+        set_node_open_in(&review, &mut cx, &file_id, false).expect("fold file");
+        set_node_open_in(&review, &mut cx, &file_id, true).expect("reopen file");
+        cx.run_until_parked();
+        let future_editor = file_editor_for(
+            &review,
+            &mut cx,
+            "fixture-pr",
+            "crates/replay/src/transport.rs",
+        )
+        .expect("new fixture editor");
+        assert!(
+            future_editor.read_with(&mut cx, |editor, _| editor.is_split()),
+            "future editors must use the review's diff layout"
+        );
+
+        review
+            .update_in(&mut cx, |review, window, cx| {
+                review.set_diff_view_style(DiffViewStyle::Unified, window, cx)
+            })
+            .expect("switch to unified");
+        cx.run_until_parked();
+        assert!(
+            !future_editor.read_with(&mut cx, |editor, _| editor.is_split()),
+            "live editor must return to unified"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_file_editors_suppress_embedded_buffer_headers(cx: &mut TestAppContext) {
+        init_test(cx, DiffViewStyle::Unified);
+        let (payload, content) = SmartReview::fixture();
+        let (review, window) = open_fixture(cx, payload, content).await;
+        let mut cx = VisualTestContext::from_window(window, cx);
+        cx.run_until_parked();
+
+        let file_editor = file_editor_for(
+            &review,
+            &mut cx,
+            "fixture-pr",
+            "crates/replay/src/transport.rs",
+        )
+        .expect("fixture editor");
+        assert!(
+            !file_editor.read_with(&mut cx, |editor, cx| {
+                editor
+                    .rhs_editor()
+                    .read(cx)
+                    .buffer()
+                    .read(cx)
+                    .snapshot(cx)
+                    .show_headers()
+            }),
+            "the outer file card owns the path header in unified mode"
+        );
+
+        review
+            .update_in(&mut cx, |review, window, cx| {
+                review.set_diff_view_style(DiffViewStyle::Split, window, cx)
+            })
+            .expect("switch to split");
+        cx.run_until_parked();
+        assert!(
+            !file_editor.read_with(&mut cx, |editor, cx| {
+                editor
+                    .lhs_editor()
+                    .expect("split editor has a base side")
+                    .read(cx)
+                    .buffer()
+                    .read(cx)
+                    .snapshot(cx)
+                    .show_headers()
+            }),
+            "the base side must not reintroduce the path header"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_outer_open_file_opens_the_loaded_git_blob(cx: &mut TestAppContext) {
+        init_test(cx, DiffViewStyle::Unified);
+        let (payload, content) = SmartReview::fixture();
+        let expected_head = content.files[0].head_text.clone();
+        let (review, window) = open_fixture(cx, payload, content).await;
+        let mut cx = VisualTestContext::from_window(window, cx);
+        cx.run_until_parked();
+
+        let file_id = file_node_id("fixture-pr", "crates/replay/src/transport.rs");
+        let workspace = review.read_with(&mut cx, |review, _| {
+            review.workspace.upgrade().expect("workspace")
+        });
+        let head_buffer = review.read_with(&mut cx, |review, _| {
+            review
+                .loaded_file_for(&file_id)
+                .expect("loaded file")
+                .head_buffer
+                .clone()
+        });
+
+        review
+            .update_in(&mut cx, |review, window, cx| {
+                review.open_file(&file_id, window, cx)
+            })
+            .expect("open file action");
+        cx.run_until_parked();
+
+        workspace.read_with(&mut cx, |workspace, cx| {
+            let editor = workspace
+                .active_item_as::<Editor>(cx)
+                .expect("Open File activates an editor tab");
+            let editor = editor.read(cx);
+            assert!(editor.read_only(cx));
+            assert_eq!(
+                editor
+                    .buffer()
+                    .read(cx)
+                    .as_singleton()
+                    .expect("singleton Git blob buffer"),
+                head_buffer
+            );
+            assert_eq!(editor.buffer().read(cx).snapshot(cx).text(), expected_head);
+        });
+    }
+
+    #[gpui::test]
     async fn test_read_only_review_rejects_mutations(cx: &mut TestAppContext) {
         init_test(cx, DiffViewStyle::Unified);
         let (payload, content) = SmartReview::fixture();
@@ -6800,7 +7082,7 @@ mod tests {
             }),
             (
                 format!(
-                    "Sidecar .zed/overviews @ {} ({}) · base {} → reviewed {} · 2 PRs",
+                    "Sidecar .zed/overviews @ {} ({}) · {} → {} · 2 PRs",
                     fixture.metadata_ref,
                     short_sha(&fixture.metadata_sha),
                     short_sha(&fixture.base_sha),
@@ -7108,8 +7390,94 @@ mod tests {
             ]
         );
 
-        switch_mode_in(&smart_review, &mut cx, SmartReviewMode::Tour).expect("switch to tour");
+        let mode_focus = smart_review.read_with(&mut cx, |review, cx| {
+            review.component_focus_handle("smart-review-tour-mode", cx)
+        });
+        cx.update(|window, cx| {
+            mode_focus.focus(window, cx);
+            drop(window.draw(cx));
+        });
+        cx.simulate_keystrokes("space");
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                    keystroke: gpui::Keystroke::parse("space").expect("space key"),
+                }),
+                cx,
+            );
+        });
         cx.run_until_parked();
+        assert_eq!(
+            smart_review.read_with(&mut cx, |review, _| review.mode),
+            SmartReviewMode::Tour,
+            "the mode segment activates from the keyboard"
+        );
+        assert_eq!(
+            smart_review.read_with(&mut cx, |review, _| review.tour_step_index),
+            0
+        );
+        assert_eq!(
+            smart_review
+                .read_with(&mut cx, |review, _| review.breadcrumbs())
+                .into_iter()
+                .map(|crumb| crumb.label)
+                .collect::<Vec<_>>(),
+            vec!["Tour", "Stack"]
+        );
+
+        select_tour_step_in(&smart_review, &mut cx, 1).expect("select the second step");
+        cx.run_until_parked();
+        assert_eq!(
+            smart_review
+                .read_with(&mut cx, |review, _| review.breadcrumbs())
+                .into_iter()
+                .map(|crumb| crumb.label)
+                .collect::<Vec<_>>(),
+            vec!["Tour", "Batch the send"]
+        );
+        let citation_editor = tour_file_editor_for(&smart_review, &mut cx, "s2", "p1", "a.txt")
+            .expect("tour citation editor");
+        assert!(
+            !citation_editor.read_with(&mut cx, |editor, cx| {
+                editor
+                    .rhs_editor()
+                    .read(cx)
+                    .buffer()
+                    .read(cx)
+                    .snapshot(cx)
+                    .show_headers()
+            }),
+            "tour citations use the same header-free diff editor"
+        );
+        smart_review
+            .update_in(&mut cx, |review, window, cx| {
+                review.set_diff_view_style(DiffViewStyle::Split, window, cx)
+            })
+            .expect("tour diff layout switch");
+        cx.run_until_parked();
+        let (rhs_headers, style, lhs_headers) = citation_editor.read_with(&mut cx, |editor, cx| {
+            (
+                editor
+                    .rhs_editor()
+                    .read(cx)
+                    .buffer()
+                    .read(cx)
+                    .snapshot(cx)
+                    .show_headers(),
+                editor.diff_view_style(),
+                editor
+                    .lhs_editor()
+                    .map(|lhs| lhs.read(cx).buffer().read(cx).snapshot(cx).show_headers()),
+            )
+        });
+        assert_eq!(style, DiffViewStyle::Split);
+        assert!(!rhs_headers);
+        assert!(lhs_headers.is_none_or(|headers| !headers));
+        smart_review
+            .update_in(&mut cx, |review, window, cx| {
+                review.select_breadcrumb(SmartReviewCrumbTarget::TourStep(0), window, cx)
+            })
+            .expect("the Tour crumb returns to the first step");
         assert_eq!(
             smart_review.read_with(&mut cx, |review, _| review.tour_step_index),
             0
@@ -8358,6 +8726,7 @@ mod tests {
                     review
                         .set_node_open(pull_request_node_id("p3"), false, window, cx)
                         .expect("fold the third PR");
+                    review.focus_node(Some(file_node_id("p1", "crates/replay/transport.rs")));
                 });
             })
             .expect("set multi-PR folds");
@@ -8725,6 +9094,9 @@ mod tests {
                     review
                         .select_tour_step(1, window, cx)
                         .expect("select the cited step");
+                    review
+                        .set_diff_view_style(DiffViewStyle::Split, window, cx)
+                        .expect("render the tour diff in split mode");
                 });
             })
             .expect("set tour state");
