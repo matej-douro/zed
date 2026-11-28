@@ -544,6 +544,8 @@ pub struct SplittableEditor {
     /// mode, regardless of the current diff view style setting.
     too_narrow_for_split: bool,
     last_width: Option<Pixels>,
+    minimum_split_diff_width_override: Option<f32>,
+    follows_global_diff_view_style: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -580,6 +582,26 @@ impl SplittableEditor {
 
     pub fn is_split(&self) -> bool {
         self.lhs.is_some()
+    }
+
+    /// Stops this editor from adopting later global diff layout changes.
+    /// The editor keeps its current and explicitly assigned diff layout.
+    pub fn set_follows_global_diff_view_style(&mut self, follows: bool) {
+        self.follows_global_diff_view_style = follows;
+    }
+
+    /// Overrides the configured minimum width for split mode on this editor.
+    /// `None` keeps the global [`EditorSettings::minimum_split_diff_width`].
+    pub fn set_minimum_split_diff_width_override(
+        &mut self,
+        width: Option<f32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.minimum_split_diff_width_override = width;
+        if let Some(last_width) = self.last_width {
+            self.width_changed(last_width, window, cx);
+        }
     }
 
     pub fn set_diff_hunk_renderer(
@@ -657,6 +679,9 @@ impl SplittableEditor {
                 }
             }),
             cx.observe_global_in::<SettingsStore>(window, move |this, window, cx| {
+                if !this.follows_global_diff_view_style {
+                    return;
+                }
                 let diff_view_style = EditorSettings::get_global(cx).diff_view_style;
                 if this.diff_view_style() != diff_view_style {
                     this.toggle_split(&ToggleSplitDiff, window, cx);
@@ -705,6 +730,8 @@ impl SplittableEditor {
             searched_side: None,
             too_narrow_for_split: false,
             last_width: None,
+            minimum_split_diff_width_override: None,
+            follows_global_diff_view_style: true,
             _subscriptions: subscriptions,
         }
     }
@@ -1414,7 +1441,9 @@ impl SplittableEditor {
     fn width_changed(&mut self, width: Pixels, window: &mut Window, cx: &mut Context<Self>) {
         self.last_width = Some(width);
 
-        let min_ems = EditorSettings::get_global(cx).minimum_split_diff_width;
+        let min_ems = self
+            .minimum_split_diff_width_override
+            .unwrap_or_else(|| EditorSettings::get_global(cx).minimum_split_diff_width);
 
         let style = self.rhs_editor.read(cx).create_style(cx);
         let font_id = window.text_system().resolve_font(&style.text.font());
