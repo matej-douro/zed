@@ -19,7 +19,7 @@ use language::{Buffer, Capability, OffsetRangeExt as _, Point};
 use multi_buffer::PathKey;
 use project::{Project, git_store::Repository};
 use serde::Deserialize;
-use settings::{DiffViewStyle, Settings, SettingsStore};
+use settings::{DiffViewStyle, Settings};
 use stack_review::{
     DirectoryEntry, FileStatus as StackFileStatus, PullRequest as StackPullRequest,
     SmartReview as StackReviewModel, StackReview, StackTour, TourStep as StackTourStep,
@@ -829,15 +829,6 @@ impl SmartReview {
             );
         }
 
-        cx.observe_global::<SettingsStore>(|this, cx| {
-            let style = EditorSettings::get_global(cx).diff_view_style;
-            if this.diff_view_style != style {
-                this.diff_view_style = style;
-                cx.notify();
-            }
-        })
-        .detach();
-
         Self {
             stack_number,
             remote,
@@ -1570,7 +1561,7 @@ impl SmartReview {
             .upgrade()
             .context("Smart Review workspace was dropped")?;
         let editor = cx.new(|cx| {
-            let editor = SplittableEditor::new(
+            let mut editor = SplittableEditor::new(
                 self.diff_view_style,
                 multibuffer,
                 self.project.clone(),
@@ -1578,6 +1569,8 @@ impl SmartReview {
                 window,
                 cx,
             );
+            editor.set_follows_global_diff_view_style(false);
+            editor.set_minimum_split_diff_width_override(Some(0.0), window, cx);
             editor.set_diff_hunk_renderer(Some(Arc::new(HiddenDiffHunkRenderer)), cx);
             editor.rhs_editor().update(cx, |editor, _| {
                 editor.set_read_only(true);
@@ -4927,6 +4920,24 @@ mod tests {
             "live editor must follow the review's diff layout"
         );
 
+        cx.update(|_, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(DiffViewStyle::Unified);
+                });
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            review.read_with(&mut cx, |review, _| review.diff_view_style),
+            DiffViewStyle::Split,
+            "unrelated settings updates must not change the review toolbar"
+        );
+        assert!(
+            file_editor.read_with(&mut cx, |editor, _| editor.is_split()),
+            "unrelated settings updates must not change a live review editor"
+        );
+
         let file_id = file_node_id("fixture-pr", "crates/replay/src/transport.rs");
         set_node_open_in(&review, &mut cx, &file_id, false).expect("fold file");
         set_node_open_in(&review, &mut cx, &file_id, true).expect("reopen file");
@@ -7455,24 +7466,30 @@ mod tests {
             })
             .expect("tour diff layout switch");
         cx.run_until_parked();
-        let (rhs_headers, style, lhs_headers) = citation_editor.read_with(&mut cx, |editor, cx| {
-            (
-                editor
-                    .rhs_editor()
-                    .read(cx)
-                    .buffer()
-                    .read(cx)
-                    .snapshot(cx)
-                    .show_headers(),
-                editor.diff_view_style(),
-                editor
-                    .lhs_editor()
-                    .map(|lhs| lhs.read(cx).buffer().read(cx).snapshot(cx).show_headers()),
-            )
-        });
+        let (rhs_headers, style, is_split, lhs_headers) =
+            citation_editor.read_with(&mut cx, |editor, cx| {
+                (
+                    editor
+                        .rhs_editor()
+                        .read(cx)
+                        .buffer()
+                        .read(cx)
+                        .snapshot(cx)
+                        .show_headers(),
+                    editor.diff_view_style(),
+                    editor.is_split(),
+                    editor
+                        .lhs_editor()
+                        .map(|lhs| lhs.read(cx).buffer().read(cx).snapshot(cx).show_headers()),
+                )
+            });
         assert_eq!(style, DiffViewStyle::Split);
+        assert!(
+            is_split,
+            "the Tour card must render split, not only report the selected style"
+        );
         assert!(!rhs_headers);
-        assert!(lhs_headers.is_none_or(|headers| !headers));
+        assert!(!lhs_headers.expect("Tour split editor has a base side"));
         smart_review
             .update_in(&mut cx, |review, window, cx| {
                 review.select_breadcrumb(SmartReviewCrumbTarget::TourStep(0), window, cx)
