@@ -4,34 +4,36 @@ use buffer_diff::BufferDiff;
 use collections::HashMap;
 use editor::{
     Editor, EditorEvent, EditorSettings, HiddenDiffHunkRenderer, MultiBuffer, SplittableEditor,
-    multibuffer_context_lines,
+    ToggleSplitDiff, multibuffer_context_lines,
 };
 use git::{
     repository::RepoPath,
     status::{DiffTreeType, TreeDiffStatus},
 };
 use gpui::{
-    AnyElement, App, AppContext as _, AsyncApp, AsyncWindowContext, Context, DefiniteLength,
-    Entity, EventEmitter, FocusHandle, Focusable, IntoElement, Render, ScrollHandle, SharedString,
-    Subscription, Task, WeakEntity, Window, actions, div, point, px,
+    AnyElement, App, AppContext as _, AsyncApp, AsyncWindowContext, Bounds, Context,
+    DefiniteLength, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, Render, Role,
+    ScrollHandle, SharedString, Subscription, Task, WeakEntity, Window, actions, div, point, px,
 };
 use language::{Buffer, Capability, OffsetRangeExt as _, Point};
 use multi_buffer::PathKey;
 use project::{Project, git_store::Repository};
 use serde::Deserialize;
-use settings::Settings;
+use settings::{DiffViewStyle, Settings, SettingsStore};
 use stack_review::{
     DirectoryEntry, FileStatus as StackFileStatus, PullRequest as StackPullRequest,
     SmartReview as StackReviewModel, StackReview, StackTour, TourStep as StackTourStep,
 };
 use std::{
     any::{Any, TypeId},
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap as StdHashMap, HashSet},
     ops::Range,
     path::Path,
+    rc::Rc,
     sync::Arc,
 };
-use ui::{DiffStat, prelude::*};
+use ui::{DiffStat, Tooltip, prelude::*};
 use util::{ResultExt as _, paths::PathStyle, rel_path::RelPath};
 use workspace::{
     Item, ItemHandle as _, ItemNavHistory, ToolbarItemLocation, Workspace, item::ItemEvent,
@@ -191,6 +193,52 @@ enum SmartReviewMode {
     #[default]
     Tree,
     Tour,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SmartReviewCrumbTarget {
+    Stack,
+    PullRequest(String),
+    Directory {
+        pull_request_id: String,
+        path: String,
+    },
+    File {
+        pull_request_id: String,
+        path: String,
+    },
+    TourStep(usize),
+}
+
+impl SmartReviewCrumbTarget {
+    fn element_id(&self) -> String {
+        match self {
+            SmartReviewCrumbTarget::Stack => "stack".into(),
+            SmartReviewCrumbTarget::PullRequest(id) => format!("pr-{id}"),
+            SmartReviewCrumbTarget::Directory {
+                pull_request_id,
+                path,
+            } => format!("dir-{pull_request_id}-{path}"),
+            SmartReviewCrumbTarget::File {
+                pull_request_id,
+                path,
+            } => format!("file-{pull_request_id}-{path}"),
+            SmartReviewCrumbTarget::TourStep(index) => format!("tour-step-{index}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SmartReviewCrumbSeparator {
+    Chevron,
+    Slash,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SmartReviewCrumb {
+    label: String,
+    target: SmartReviewCrumbTarget,
+    separator: Option<SmartReviewCrumbSeparator>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -414,11 +462,15 @@ pub struct SmartReview {
     tour_step_index: usize,
     visited_tour_steps: HashSet<String>,
     tour_expanded_files: HashSet<SmartReviewNodeId>,
+    focused_node: Option<SmartReviewNodeId>,
+    diff_view_style: DiffViewStyle,
     file_editors: HashMap<SmartReviewNodeId, SmartReviewFileEditor>,
     context_lines: u32,
     project: Entity<Project>,
     workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
+    component_focus_handles: RefCell<StdHashMap<String, FocusHandle>>,
+    node_bounds: Rc<RefCell<StdHashMap<SmartReviewNodeId, Bounds<gpui::Pixels>>>>,
     tree_scroll_handle: ScrollHandle,
     tour_scroll_handle: ScrollHandle,
 }
@@ -777,6 +829,15 @@ impl SmartReview {
             );
         }
 
+        cx.observe_global::<SettingsStore>(|this, cx| {
+            let style = EditorSettings::get_global(cx).diff_view_style;
+            if this.diff_view_style != style {
+                this.diff_view_style = style;
+                cx.notify();
+            }
+        })
+        .detach();
+
         Self {
             stack_number,
             remote,
@@ -789,11 +850,15 @@ impl SmartReview {
             tour_step_index: 0,
             visited_tour_steps: HashSet::default(),
             tour_expanded_files: HashSet::default(),
+            focused_node: None,
+            diff_view_style: EditorSettings::get_global(cx).diff_view_style,
             file_editors: HashMap::default(),
             context_lines,
             project,
             workspace,
             focus_handle: cx.focus_handle(),
+            component_focus_handles: RefCell::new(StdHashMap::default()),
+            node_bounds: Rc::new(RefCell::new(StdHashMap::default())),
             tree_scroll_handle: ScrollHandle::new(),
             tour_scroll_handle: ScrollHandle::new(),
         }
@@ -1495,7 +1560,7 @@ impl SmartReview {
         cx: &mut Context<Self>,
     ) -> Result<SmartReviewFileEditor> {
         let multibuffer = cx.new(|cx| {
-            let mut multibuffer = MultiBuffer::new(Capability::ReadOnly);
+            let mut multibuffer = MultiBuffer::without_headers(Capability::ReadOnly);
             multibuffer.set_all_diff_hunks_expanded(cx);
             multibuffer
         });
@@ -1506,7 +1571,7 @@ impl SmartReview {
             .context("Smart Review workspace was dropped")?;
         let editor = cx.new(|cx| {
             let editor = SplittableEditor::new(
-                EditorSettings::get_global(cx).diff_view_style,
+                self.diff_view_style,
                 multibuffer,
                 self.project.clone(),
                 workspace,
@@ -1654,6 +1719,289 @@ impl SmartReview {
         self.is_expanded(id) && !self.file_editors.contains_key(id)
     }
 
+    fn component_focus_handle(&self, key: &str, cx: &App) -> FocusHandle {
+        self.component_focus_handles
+            .borrow_mut()
+            .entry(key.to_owned())
+            .or_insert_with(|| cx.focus_handle())
+            .clone()
+    }
+
+    fn focus_node(&mut self, id: Option<SmartReviewNodeId>) {
+        self.focused_node = id;
+    }
+
+    fn open_ancestors(&mut self, id: &SmartReviewNodeId) -> bool {
+        match id {
+            SmartReviewNodeId::PullRequest(_) => false,
+            SmartReviewNodeId::Directory {
+                pull_request_id,
+                path,
+            } => self.open_pull_request_and_parent_directories(pull_request_id, path),
+            SmartReviewNodeId::File {
+                pull_request_id,
+                path,
+            } => self.open_pull_request_and_parent_directories(pull_request_id, path),
+            SmartReviewNodeId::TourFile { .. } => false,
+        }
+    }
+
+    fn open_pull_request_and_parent_directories(
+        &mut self,
+        pull_request_id: &str,
+        path: &str,
+    ) -> bool {
+        let mut changed = self
+            .expanded_nodes
+            .insert(pull_request_node_id(pull_request_id));
+        let mut prefix = String::new();
+        let mut segments = path.split('/').peekable();
+        while let Some(segment) = segments.next() {
+            if segments.peek().is_none() {
+                break;
+            }
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(segment);
+            changed |= self
+                .expanded_nodes
+                .insert(directory_node_id(pull_request_id, &prefix));
+        }
+        changed
+    }
+
+    fn reveal_node(
+        &mut self,
+        id: SmartReviewNodeId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let opened = self.open_ancestors(&id);
+        self.focused_node = Some(id.clone());
+        if opened {
+            self.sync_file_editors(window, cx)?;
+        }
+
+        let review = cx.entity().downgrade();
+        window.defer(cx, move |_, cx| {
+            review
+                .update(cx, |this, cx| this.scroll_to_node(&id, cx))
+                .log_err();
+        });
+        cx.notify();
+        Ok(())
+    }
+
+    fn scroll_to_node(&mut self, id: &SmartReviewNodeId, cx: &mut Context<Self>) {
+        let Some(bounds) = self.node_bounds.borrow().get(id).copied() else {
+            return;
+        };
+        let viewport = self.tree_scroll_handle.bounds();
+        if viewport.size.height <= px(0.) {
+            return;
+        }
+        let offset = self.tree_scroll_handle.offset();
+        let y = (offset.y + bounds.top() - viewport.top() - px(24.)).max(px(0.));
+        self.tree_scroll_handle.set_offset(point(offset.x, y));
+        cx.notify();
+    }
+
+    fn track_node(&self, id: SmartReviewNodeId, element: AnyElement) -> AnyElement {
+        let node_bounds = self.node_bounds.clone();
+        let tracked_id = id.clone();
+        div()
+            .on_children_prepainted(move |children, _, _| {
+                if let Some(bounds) = children.first() {
+                    node_bounds.borrow_mut().insert(tracked_id.clone(), *bounds);
+                }
+            })
+            .id(format!("smart-review-node-{}", id.element_id()))
+            .child(element)
+            .into_any_element()
+    }
+
+    fn breadcrumbs(&self) -> Vec<SmartReviewCrumb> {
+        if self.mode == SmartReviewMode::Tour {
+            let stack = SmartReviewCrumb {
+                label: "Tour".to_owned(),
+                target: SmartReviewCrumbTarget::TourStep(0),
+                separator: Some(SmartReviewCrumbSeparator::Chevron),
+            };
+            return match self.current_tour_step() {
+                Some(step) => vec![
+                    stack,
+                    SmartReviewCrumb {
+                        label: step.label.clone(),
+                        target: SmartReviewCrumbTarget::TourStep(self.tour_step_index),
+                        separator: None,
+                    },
+                ],
+                None => vec![SmartReviewCrumb {
+                    separator: None,
+                    ..stack
+                }],
+            };
+        }
+
+        let stack = SmartReviewCrumb {
+            label: format!("Stack #{}", self.stack_number),
+            target: SmartReviewCrumbTarget::Stack,
+            separator: None,
+        };
+        let Some(id) = self.focused_node.as_ref() else {
+            return vec![stack];
+        };
+
+        let (pull_request_id, path, is_file) = match id {
+            SmartReviewNodeId::PullRequest(pull_request_id) => (pull_request_id, None, false),
+            SmartReviewNodeId::Directory {
+                pull_request_id,
+                path,
+            } => (pull_request_id, Some(path.as_str()), false),
+            SmartReviewNodeId::File {
+                pull_request_id,
+                path,
+            } => (pull_request_id, Some(path.as_str()), true),
+            SmartReviewNodeId::TourFile { .. } => return vec![stack],
+        };
+        let Some(pull_request) = self
+            .pull_requests
+            .iter()
+            .find(|pull_request| &pull_request.id == pull_request_id)
+        else {
+            return vec![stack];
+        };
+
+        let mut crumbs = vec![SmartReviewCrumb {
+            separator: Some(SmartReviewCrumbSeparator::Chevron),
+            ..stack
+        }];
+        let pull_request_crumb = SmartReviewCrumb {
+            label: format!("PR #{}", pull_request.number),
+            target: SmartReviewCrumbTarget::PullRequest(pull_request_id.clone()),
+            separator: path.map(|_| SmartReviewCrumbSeparator::Slash),
+        };
+        crumbs.push(pull_request_crumb);
+
+        let Some(path) = path else {
+            return crumbs;
+        };
+        let segments = path.split('/').collect::<Vec<_>>();
+        if segments.is_empty() {
+            return crumbs;
+        }
+        let directory_count = if is_file {
+            segments.len().saturating_sub(1)
+        } else {
+            segments.len()
+        };
+        for (index, segment) in segments.iter().take(directory_count).enumerate() {
+            let path = segments[..=index].join("/");
+            crumbs.push(SmartReviewCrumb {
+                label: (*segment).to_owned(),
+                target: SmartReviewCrumbTarget::Directory {
+                    pull_request_id: pull_request_id.clone(),
+                    path,
+                },
+                separator: Some(SmartReviewCrumbSeparator::Slash),
+            });
+        }
+        if is_file {
+            crumbs.push(SmartReviewCrumb {
+                label: segments.last().copied().unwrap_or_default().to_owned(),
+                target: SmartReviewCrumbTarget::File {
+                    pull_request_id: pull_request_id.clone(),
+                    path: path.to_owned(),
+                },
+                separator: None,
+            });
+        } else if let Some(last) = crumbs.last_mut() {
+            last.separator = None;
+        }
+        crumbs
+    }
+
+    fn select_breadcrumb(
+        &mut self,
+        target: SmartReviewCrumbTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        match target {
+            SmartReviewCrumbTarget::Stack => {
+                self.focused_node = None;
+                self.tree_scroll_handle.set_offset(point(px(0.), px(0.)));
+                cx.notify();
+            }
+            SmartReviewCrumbTarget::TourStep(index) => {
+                self.select_tour_step(index, window, cx)?;
+            }
+            SmartReviewCrumbTarget::PullRequest(pull_request_id) => {
+                self.reveal_node(pull_request_node_id(&pull_request_id), window, cx)?;
+            }
+            SmartReviewCrumbTarget::Directory {
+                pull_request_id,
+                path,
+            } => {
+                self.reveal_node(directory_node_id(&pull_request_id, &path), window, cx)?;
+            }
+            SmartReviewCrumbTarget::File {
+                pull_request_id,
+                path,
+            } => {
+                self.reveal_node(file_node_id(&pull_request_id, &path), window, cx)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn set_diff_view_style(
+        &mut self,
+        style: DiffViewStyle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if self.diff_view_style == style {
+            return Ok(());
+        }
+        self.diff_view_style = style;
+        for file_editor in self.file_editors.values() {
+            file_editor.editor.update(cx, |editor, cx| {
+                if editor.diff_view_style() != style {
+                    editor.toggle_split(&ToggleSplitDiff, window, cx);
+                }
+            });
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    fn open_file(
+        &mut self,
+        id: &SmartReviewNodeId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let loaded = self
+            .loaded_file_for(id)
+            .with_context(|| format!("Smart Review has no loaded content for {id:?}"))?;
+        let buffer = loaded.head_buffer.clone();
+        let workspace = self
+            .workspace
+            .upgrade()
+            .context("Smart Review workspace was dropped")?;
+        window.defer(cx, move |window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                let editor = workspace.open_project_item::<Editor>(
+                    None, buffer, true, true, false, false, window, cx,
+                );
+                editor.update(cx, |editor, _| editor.set_read_only(true));
+            });
+        });
+        Ok(())
+    }
+
     #[cfg(test)]
     fn tour_file_editor(
         &self,
@@ -1783,16 +2131,13 @@ impl SmartReview {
 
     fn provenance_label(&self) -> String {
         match &self.provenance {
-            SmartReviewProvenance::Fixture { .. } => "fixture content · refs not resolved".into(),
+            SmartReviewProvenance::Fixture { .. } => "fixture · refs unresolved".into(),
             SmartReviewProvenance::Git {
                 base_sha,
                 reviewed_sha,
             } => {
-                let mut label = format!(
-                    "Git content · base {} → reviewed {}",
-                    short_sha(base_sha),
-                    short_sha(reviewed_sha)
-                );
+                let mut label =
+                    format!("Git {} → {}", short_sha(base_sha), short_sha(reviewed_sha));
                 if self.pull_requests.len() > 1 {
                     label.push_str(&format!(" · {} PRs", self.pull_requests.len()));
                 }
@@ -1805,7 +2150,7 @@ impl SmartReview {
                 reviewed_sha,
             } => {
                 let mut label = format!(
-                    "Sidecar {} @ {} ({}) · base {} → reviewed {}",
+                    "Sidecar {} @ {} ({}) · {} → {}",
                     stack_review::OVERVIEWS_DIRECTORY,
                     metadata_ref,
                     short_sha(metadata_sha),
@@ -1834,6 +2179,7 @@ impl SmartReview {
         }
 
         let toggle_id = id.clone();
+        let focus_id = id.clone();
         let row = h_flex()
             .id(format!("smart-review-pr-row-{}", id.element_id()))
             .gap_2()
@@ -1841,6 +2187,7 @@ impl SmartReview {
             .py_1()
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, window, cx| {
+                this.focus_node(Some(focus_id.clone()));
                 this.toggle_node(toggle_id.clone(), window, cx).log_err();
             }))
             .child(
@@ -1885,10 +2232,10 @@ impl SmartReview {
         if open {
             card = card.child(v_flex().pl_2().gap_1().children(children));
         } else {
-            card = card.child(self.render_tally_footer(id, pull_request.tally, cx));
+            card = card.child(self.render_tally_footer(id.clone(), pull_request.tally, cx));
         }
 
-        card.into_any_element()
+        self.track_node(id, card.into_any_element())
     }
 
     fn render_tree_entry(
@@ -1927,6 +2274,7 @@ impl SmartReview {
         }
 
         let toggle_id = id.clone();
+        let focus_id = id.clone();
         let row = h_flex()
             .id(format!("smart-review-dir-row-{}", id.element_id()))
             .gap_2()
@@ -1934,6 +2282,7 @@ impl SmartReview {
             .py_1()
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, window, cx| {
+                this.focus_node(Some(focus_id.clone()));
                 this.toggle_node(toggle_id.clone(), window, cx).log_err();
             }))
             .child(
@@ -1979,10 +2328,10 @@ impl SmartReview {
         if open {
             card = card.child(v_flex().pl_2().gap_1().children(children));
         } else {
-            card = card.child(self.render_tally_footer(id, directory.tally, cx));
+            card = card.child(self.render_tally_footer(id.clone(), directory.tally, cx));
         }
 
-        card.into_any_element()
+        self.track_node(id, card.into_any_element())
     }
 
     fn render_file(
@@ -2004,6 +2353,8 @@ impl SmartReview {
             .to_owned();
 
         let toggle_id = id.clone();
+        let focus_id = id.clone();
+        let open_file_id = id.clone();
         let row = h_flex()
             .id(format!("smart-review-file-row-{}", id.element_id()))
             .gap_2()
@@ -2011,6 +2362,7 @@ impl SmartReview {
             .py_1()
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, window, cx| {
+                this.focus_node(Some(focus_id.clone()));
                 this.toggle_node(toggle_id.clone(), window, cx).log_err();
             }))
             .child(
@@ -2038,7 +2390,17 @@ impl SmartReview {
                 format!("smart-review-file-stat-{}", id.element_id()),
                 file.additions as usize,
                 file.deletions as usize,
-            ));
+            ))
+            .child(
+                Button::new(
+                    format!("smart-review-open-file-{}", id.element_id()),
+                    "Open File",
+                )
+                .size(ButtonSize::Compact)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_file(&open_file_id, window, cx).log_err();
+                })),
+            );
 
         let overview = Label::new(file.overview.clone())
             .size(LabelSize::Small)
@@ -2075,7 +2437,7 @@ impl SmartReview {
             }
         }
 
-        card.into_any_element()
+        self.track_node(id, card.into_any_element())
     }
 
     fn render_tally_footer(
@@ -2755,6 +3117,7 @@ impl Render for SmartReview {
             .size_full()
             .bg(cx.theme().colors().editor_background)
             .child(self.render_toolbar(cx))
+            .child(self.render_breadcrumbs(cx))
             .child(body)
     }
 }
@@ -2762,102 +3125,212 @@ impl Render for SmartReview {
 impl SmartReview {
     fn render_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let (file_count, additions, deletions) = self.totals();
-        let collapse_all = self.expanded_nodes.is_empty();
-        let toggle_label = if collapse_all {
-            "Expand all"
+        let any_open = !self.expanded_nodes.is_empty();
+        let (collapse_icon, collapse_label) = if any_open {
+            (IconName::ChevronDownUp, "Collapse all")
         } else {
-            "Collapse all"
+            (IconName::ChevronUpDown, "Expand all")
         };
 
         let mode_switch = h_flex()
+            .flex_none()
             .border_1()
             .border_color(cx.theme().colors().border)
             .rounded_sm()
             .overflow_hidden()
-            .child(self.render_mode_tab(
+            .child(self.render_mode_option(
                 "smart-review-tree-mode",
                 "Tree",
+                IconName::FileTree,
                 SmartReviewMode::Tree,
                 cx,
             ))
-            .child(self.render_mode_tab(
+            .child(self.render_mode_option(
                 "smart-review-tour-mode",
                 "Tour",
+                IconName::Book,
                 SmartReviewMode::Tour,
                 cx,
             ));
 
-        v_flex()
+        let mut leading = h_flex().flex_none().gap_2().child(mode_switch);
+        if self.mode == SmartReviewMode::Tree {
+            leading = leading.child(
+                IconButton::new("smart-review-toggle-all", collapse_icon)
+                    .icon_size(IconSize::Small)
+                    .aria_label(collapse_label)
+                    .tooltip(Tooltip::text(collapse_label))
+                    .tab_index(0isize)
+                    .track_focus(&self.component_focus_handle("smart-review-toggle-all", cx))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_collapse_all(window, cx).log_err();
+                    })),
+            );
+        }
+        leading = leading.child(
+            h_flex()
+                .flex_none()
+                .gap_1()
+                .child(
+                    IconButton::new("smart-review-diff-unified", IconName::DiffUnified)
+                        .icon_size(IconSize::Small)
+                        .aria_label("Unified diff")
+                        .tooltip(Tooltip::text("Unified diff"))
+                        .toggle_state(self.diff_view_style == DiffViewStyle::Unified)
+                        .tab_index(0isize)
+                        .track_focus(&self.component_focus_handle("smart-review-diff-unified", cx))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_diff_view_style(DiffViewStyle::Unified, window, cx)
+                                .log_err();
+                        })),
+                )
+                .child(
+                    IconButton::new("smart-review-diff-split", IconName::DiffSplit)
+                        .icon_size(IconSize::Small)
+                        .aria_label("Split diff")
+                        .tooltip(Tooltip::text("Split diff"))
+                        .toggle_state(self.diff_view_style == DiffViewStyle::Split)
+                        .tab_index(0isize)
+                        .track_focus(&self.component_focus_handle("smart-review-diff-split", cx))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_diff_view_style(DiffViewStyle::Split, window, cx)
+                                .log_err();
+                        })),
+                ),
+        );
+
+        h_flex()
             .flex_none()
-            .px_3()
-            .py_2()
-            .gap_1()
+            .h(px(31.))
+            .px_2()
+            .gap_2()
+            .overflow_hidden()
             .border_b_1()
             .border_color(cx.theme().colors().border_variant)
+            .child(leading)
             .child(
-                h_flex()
-                    .gap_2()
-                    .when(self.tour.is_some(), |this| this.child(mode_switch))
-                    .child(
-                        Label::new(format!("Stack #{}", self.stack_number))
-                            .weight(gpui::FontWeight::SEMIBOLD),
-                    )
-                    .child(
-                        Label::new(self.remote.clone())
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        Label::new(format!("{file_count} files +{additions} −{deletions}"))
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    )
-                    .when(self.mode == SmartReviewMode::Tree, |this| {
-                        this.child(
-                            Button::new("smart-review-toggle-all", toggle_label)
-                                .size(ButtonSize::Compact)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_collapse_all(window, cx).log_err();
-                                })),
-                        )
-                    })
-                    .child(
-                        Label::new(self.provenance_label())
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    ),
+                Label::new(self.provenance_label())
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted)
+                    .flex_1()
+                    .truncate(),
+            )
+            .child(
+                Label::new(format!("{file_count} files +{additions} −{deletions}"))
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted)
+                    .flex_none(),
             )
             .into_any_element()
     }
 
-    fn render_mode_tab(
+    fn render_mode_option(
         &self,
         id: &'static str,
         label: &'static str,
+        icon: IconName,
         mode: SmartReviewMode,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let selected = self.mode == mode;
-        h_flex()
-            .id(id)
-            .px_3()
-            .py_1()
-            .cursor_pointer()
-            .when(selected, |this| {
-                this.bg(cx.theme().colors().element_selected)
-            })
-            .when(!selected, |this| {
-                this.hover(|this| this.bg(cx.theme().colors().element_hover))
-            })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.switch_mode(mode, window, cx).log_err();
-            }))
-            .child(Label::new(label).size(LabelSize::Small).color(if selected {
+        Button::new(id, label)
+            .style(ButtonStyle::Transparent)
+            .size(ButtonSize::Compact)
+            .label_size(LabelSize::Small)
+            .start_icon(Icon::new(icon).size(IconSize::Small).color(if selected {
                 Color::Default
             } else {
                 Color::Muted
             }))
+            .toggle_state(selected)
+            .selected_style(ButtonStyle::Filled)
+            .disabled(mode == SmartReviewMode::Tour && self.tour.is_none())
+            .tab_index(0isize)
+            .track_focus(&self.component_focus_handle(id, cx))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.switch_mode(mode, window, cx).log_err();
+            }))
+            .into_any_element()
+    }
+
+    fn render_breadcrumbs(&self, cx: &mut Context<Self>) -> AnyElement {
+        let crumbs = self.breadcrumbs();
+        let last_index = crumbs.len().saturating_sub(1);
+        let mut children = Vec::new();
+        for (index, crumb) in crumbs.into_iter().enumerate() {
+            let SmartReviewCrumb {
+                label,
+                target,
+                separator,
+            } = crumb;
+            children.push(self.render_crumb(label, target, index == last_index, cx));
+            if let Some(separator) = separator {
+                children.push(
+                    Label::new(match separator {
+                        SmartReviewCrumbSeparator::Chevron => "›",
+                        SmartReviewCrumbSeparator::Slash => "/",
+                    })
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted)
+                    .flex_none()
+                    .into_any_element(),
+                );
+            }
+        }
+
+        h_flex()
+            .flex_none()
+            .h(px(34.))
+            .px_3()
+            .gap_1()
+            .overflow_hidden()
+            .border_b_1()
+            .border_color(cx.theme().colors().border_variant)
+            .children(children)
+            .into_any_element()
+    }
+
+    fn render_crumb(
+        &self,
+        label: String,
+        target: SmartReviewCrumbTarget,
+        is_last: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let focus_key = format!("smart-review-crumb-{}", target.element_id());
+        let focus_handle = self.component_focus_handle(&focus_key, cx);
+        let click_target = target.clone();
+        let aria_label = label.clone();
+        let is_stack = matches!(target, SmartReviewCrumbTarget::Stack);
+        let provenance = self.provenance_label();
+        div()
+            .id(focus_key)
+            .role(Role::Button)
+            .aria_label(aria_label)
+            .tab_index(0isize)
+            .track_focus(&focus_handle)
+            .cursor_pointer()
+            .min_w_0()
+            .px_1()
+            .py_0p5()
+            .rounded_sm()
+            .hover(|style| style.bg(cx.theme().colors().element_hover))
+            .when(is_stack, |this| this.tooltip(Tooltip::text(provenance)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.select_breadcrumb(click_target.clone(), window, cx)
+                    .log_err();
+            }))
+            .child(
+                Label::new(label)
+                    .buffer_font(cx)
+                    .size(LabelSize::Small)
+                    .color(if is_last {
+                        Color::Default
+                    } else {
+                        Color::Muted
+                    })
+                    .truncate(),
+            )
             .into_any_element()
     }
 
@@ -3146,6 +3619,7 @@ impl SmartReview {
         let id = tour_file_node_id(&step.id, &citation.pull_request_id, &citation.path);
         let open = self.is_expanded(&id);
         let toggle_id = id.clone();
+        let open_file_id = id.clone();
 
         let mut card = v_flex()
             .id(format!("smart-review-tour-file-card-{}", id.element_id()))
@@ -3189,7 +3663,19 @@ impl SmartReview {
                         format!("smart-review-tour-file-stat-{}", id.element_id()),
                         citation.additions as usize,
                         citation.deletions as usize,
-                    )),
+                    ))
+                    .child(
+                        Button::new(
+                            format!("smart-review-tour-open-file-{}", id.element_id()),
+                            "Open File",
+                        )
+                        .size(ButtonSize::Compact)
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.open_file(&open_file_id, window, cx).log_err();
+                            },
+                        )),
+                    ),
             )
             .child(
                 div().px_2().pb_2().child(
